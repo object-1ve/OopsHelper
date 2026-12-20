@@ -183,6 +183,35 @@ fn persisted_publish_state_is_restored() {
 }
 
 #[test]
+fn token_prefers_settings_then_env() {
+    assert_eq!(
+        resolve_token(Some(" saved "), Some("env")),
+        Some("saved".into())
+    );
+    assert_eq!(
+        resolve_token(Some("   "), Some(" env ")),
+        Some("env".into())
+    );
+    assert_eq!(resolve_token(None, Some("env")), Some("env".into()));
+    assert_eq!(resolve_token(None, None), None);
+}
+
+#[test]
+fn config_roundtrips_saved_token_and_keeps_old_configs() {
+    let old: SavedConfig =
+        serde_json::from_str(r#"{"repo":"o/r","auto_dispatch":false}"#).unwrap();
+    assert_eq!(old.token, None);
+
+    let config = SavedConfig {
+        token: Some("ghp_test".into()),
+        ..Default::default()
+    };
+    let text = serde_json::to_string(&config).unwrap();
+    let back: SavedConfig = serde_json::from_str(&text).unwrap();
+    assert_eq!(back.token.as_deref(), Some("ghp_test"));
+}
+
+#[test]
 fn validates_local_repo_path() {
     assert!(validate_local_repo("").is_err());
     assert!(validate_local_repo("D:\\definitely-not-a-real-path-oopshelper").is_err());

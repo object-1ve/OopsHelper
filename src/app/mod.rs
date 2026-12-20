@@ -7,8 +7,9 @@
 //! - `publish.rs`: merge/tag/push/reply/close publish actions
 //! - `widgets.rs`: small shared UI and pure helper functions
 //! - `titlebar.rs`: custom titlebar, window buttons, top action bar
-//! - `sidebar.rs`: left sidebar (repo/token/filters/issue list)
+//! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
+//! - `settings.rs`: settings modal (GitHub token persistence)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
 //! - `tests.rs`: unit tests
 
@@ -16,6 +17,7 @@ mod detail;
 mod persistence;
 mod publish;
 mod runs;
+mod settings;
 mod shell;
 mod sidebar;
 #[cfg(test)]
@@ -41,6 +43,15 @@ const PAGE_SIZE: u32 = 50;
 const DEFAULT_REPO: &str = "object-1ve/OopsEditor";
 /// Placeholder defaults used during early development; ignored when loading saved config.
 const LEGACY_DEFAULT_REPOS: [&str; 1] = ["zed-industries/zed"];
+
+/// Effective GitHub token: settings token first, then the `GITHUB_TOKEN` env var.
+fn resolve_token(saved: Option<&str>, env: Option<&str>) -> Option<String> {
+    saved
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .or_else(|| env.map(str::trim).filter(|token| !token.is_empty()))
+        .map(str::to_string)
+}
 
 fn initial_repo(saved: Option<String>) -> String {
     saved
@@ -91,6 +102,9 @@ struct SavedConfig {
     local_repo_dir: Option<String>,
     auto_dispatch: Option<bool>,
     auto_resume: Option<bool>,
+    /// GitHub token saved from the settings modal (stored as plain text in config.json).
+    #[serde(default)]
+    token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -200,6 +214,8 @@ pub struct OopsHelper {
     filter_input: Entity<TextInput>,
     repo_dir_input: Entity<TextInput>,
     env_token: Option<String>,
+    saved_token: Option<String>,
+    settings_open: bool,
 
     omp_program: String,
     auto_dispatch: bool,
@@ -244,12 +260,22 @@ impl OopsHelper {
             .ok()
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty());
+        let saved_token = saved
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
 
         let repo_input = cx.new(|cx| {
             TextInput::new("owner/repo，如 object-1ve/OopsEditor", repo.clone(), cx)
         });
         let token_input = cx.new(|cx| {
-            TextInput::new_secret("可选 · 仅本次会话 · 提高限流配额", "", cx)
+            TextInput::new_secret(
+                "ghp_... 或 github_pat_...",
+                saved_token.clone().unwrap_or_default(),
+                cx,
+            )
         });
         let filter_input =
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
@@ -272,6 +298,8 @@ impl OopsHelper {
             filter_input,
             repo_dir_input,
             env_token,
+            saved_token,
+            settings_open: false,
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
             auto_resume,
@@ -319,13 +347,8 @@ impl OopsHelper {
         self.issues.iter().find(|issue| issue.id == id)
     }
 
-    pub(super) fn current_token(&self, cx: &mut Context<Self>) -> Option<String> {
-        let token = self.token_input.read(cx).content().trim().to_string();
-        if token.is_empty() {
-            self.env_token.clone()
-        } else {
-            Some(token)
-        }
+    pub(super) fn current_token(&self) -> Option<String> {
+        resolve_token(self.saved_token.as_deref(), self.env_token.as_deref())
     }
 
     fn apply_rate(&mut self, data: &FetchResult) {
@@ -351,7 +374,7 @@ impl OopsHelper {
         }
 
         let state = self.state_filter.query().to_string();
-        let token = self.current_token(cx);
+        let token = self.current_token();
 
         self.repo = repo.clone();
         self.issues.clear();
@@ -419,7 +442,7 @@ impl OopsHelper {
             return;
         };
         let state = self.state_filter.query().to_string();
-        let token = self.current_token(cx);
+        let token = self.current_token();
         let next_page = self.page + 1;
 
         self.loading_more = true;

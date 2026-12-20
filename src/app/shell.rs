@@ -205,6 +205,7 @@ impl Render for OopsHelper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let maximized = window.is_maximized();
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -222,5 +223,8 @@ impl Render for OopsHelper {
                     .child(self.render_sidebar(cx))
                     .child(self.render_main(cx)),
             )
+            .when(self.settings_open, |element| {
+                element.child(self.render_settings(cx))
+            })
     }
 }

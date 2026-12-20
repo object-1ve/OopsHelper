@@ -1,4 +1,4 @@
-//! Left sidebar: repo/token inputs, filters, dispatch switches and issue list.
+//! Left sidebar: repo input, filters, dispatch switches and issue list.
 
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 
@@ -143,14 +143,6 @@ impl OopsHelper {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_state_filter(filter, cx)))
             }));
 
-        let token_label = if self.env_token.is_some()
-            && self.token_input.read(cx).content().trim().is_empty()
-        {
-            "TOKEN（已读取环境变量 GITHUB_TOKEN）"
-        } else {
-            "TOKEN（可选 · 仅本次会话）"
-        };
-
         let auto_box = div()
             .flex_none()
             .size(px(14.))
@@ -245,8 +237,13 @@ impl OopsHelper {
             .gap(px(7.))
             .child(field_label("仓库 REPOSITORY"))
             .child(self.repo_input.clone())
-            .child(field_label(token_label))
-            .child(self.token_input.clone())
+            .child(
+                div()
+                    .px(px(2.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("GitHub Token 在右上角 ⚙ 设置中配置"),
+            )
             .child(div().h(px(2.)))
             .child(fetch_button)
             .child(div().h(px(2.)))

@@ -16,6 +16,7 @@ enum WindowGlyph {
     Minimize,
     Maximize { restore: bool },
     Close,
+    Settings,
 }
 
 fn window_button(
@@ -95,6 +96,14 @@ fn window_button(
             .line_height(px(12.))
             .group_hover(id, move |style| style.text_color(rgb(hover_color)))
             .child("✕"),
+        WindowGlyph::Settings => div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(15.))
+            .line_height(px(15.))
+            .group_hover(id, move |style| style.text_color(rgb(hover_color)))
+            .child("⚙"),
     };
     button.child(icon)
 }
@@ -187,6 +196,14 @@ impl OopsHelper {
                     .items_center()
                     .gap(px(2.))
                     .pr(px(12.))
+                    .child(
+                        div().mr(px(6.)).child(window_button(
+                            "titlebar-settings",
+                            WindowGlyph::Settings,
+                            false,
+                            cx.listener(|this, _, _, cx| this.open_settings(cx)),
+                        )),
+                    )
                     .child(window_button(
                         "titlebar-min",
                         WindowGlyph::Minimize,

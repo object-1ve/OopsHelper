@@ -138,6 +138,7 @@ impl OopsHelper {
             local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
+            token: self.saved_token.clone(),
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

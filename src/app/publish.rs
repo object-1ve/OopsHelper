@@ -14,7 +14,7 @@ impl OopsHelper {
     fn publish_token_missing(&mut self, key: &(String, u64)) {
         if let Some(entry) = self.runs.get_mut(key) {
             entry.publish_error = Some(
-                "发布需要 GitHub Token：请在左侧填写 Token 或设置 GITHUB_TOKEN 环境变量。"
+                "发布需要 GitHub Token：请在右上角设置中填写 Token 或设置 GITHUB_TOKEN 环境变量。"
                     .to_string(),
             );
         }
@@ -28,7 +28,7 @@ impl OopsHelper {
         if entry.status != RunStatus::Done || entry.publishing || entry.comment_url.is_some() {
             return;
         }
-        if self.current_token(cx).is_none() {
+        if self.current_token().is_none() {
             self.publish_token_missing(&key);
             cx.notify();
             return;
@@ -49,7 +49,7 @@ impl OopsHelper {
         if entry.publishing || entry.closed_at.is_some() {
             return;
         }
-        if self.current_token(cx).is_none() {
+        if self.current_token().is_none() {
             self.publish_token_missing(&key);
             cx.notify();
             return;
@@ -105,7 +105,7 @@ impl OopsHelper {
             return;
         };
         let key = (confirm.repo.clone(), confirm.number);
-        let Some(token) = self.current_token(cx) else {
+        let Some(token) = self.current_token() else {
             self.publish_token_missing(&key);
             cx.notify();
             return;
