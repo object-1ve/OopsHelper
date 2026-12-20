@@ -362,37 +362,118 @@ fn state_badge(state: &str) -> Div {
         .child(label)
 }
 
+#[derive(Clone, Copy)]
+enum WindowGlyph {
+    Minimize,
+    Maximize { restore: bool },
+    Close,
+}
+
 fn window_button(
     id: &'static str,
-    glyph: &'static str,
-    area: WindowControlArea,
+    glyph: WindowGlyph,
     danger: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let mut button = div()
         .id(id)
         .occlude()
-        .window_control_area(area)
-        .w(px(42.))
-        .h(px(28.))
+        .group(id)
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .text_size(px(12.))
-        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::TEXT_MUTED))
         .cursor_pointer()
-        .hover(move |style| {
-            if danger {
-                style.bg(rgb(theme::ERROR)).text_color(rgb(theme::ON_ACCENT))
-            } else {
-                style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT))
-            }
-        })
-        .active(|style| style.opacity(0.72))
-        .on_click(on_click)
-        .child(glyph)
+        .on_click(on_click);
+    if danger {
+        button = button
+            .hover(|style| style.bg(rgb(theme::ERROR)).text_color(rgb(theme::ON_ACCENT)));
+    } else {
+        button = button
+            .hover(|style| style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)));
+    }
+    let hover_color = if danger {
+        theme::ON_ACCENT
+    } else {
+        theme::TEXT
+    };
+    let icon: Div = match glyph {
+        WindowGlyph::Minimize => div()
+            .w(px(10.))
+            .h(px(1.25))
+            .rounded(px(0.625))
+            .bg(rgb(theme::TEXT_MUTED))
+            .group_hover(id, move |style| style.bg(rgb(hover_color))),
+        WindowGlyph::Maximize { restore: false } => div()
+            .size(px(10.))
+            .rounded(px(1.))
+            .border_1()
+            .border_color(rgb(theme::TEXT_MUTED))
+            .group_hover(id, move |style| style.border_color(rgb(hover_color))),
+        WindowGlyph::Maximize { restore: true } => div()
+            .relative()
+            .size(px(10.))
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .size(px(7.5))
+                    .rounded(px(1.))
+                    .border_1()
+                    .border_color(rgb(theme::TEXT_MUTED))
+                    .group_hover(id, move |style| style.border_color(rgb(hover_color))),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .size(px(7.5))
+                    .rounded(px(1.))
+                    .border_1()
+                    .border_color(rgb(theme::TEXT_MUTED))
+                    .group_hover(id, move |style| style.border_color(rgb(hover_color))),
+            ),
+        WindowGlyph::Close => div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(12.))
+            .font_weight(FontWeight::NORMAL)
+            .line_height(px(12.))
+            .group_hover(id, move |style| style.text_color(rgb(hover_color)))
+            .child("✕"),
+    };
+    button.child(icon)
+}
+
+#[cfg(windows)]
+fn toggle_maximize(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if !window.is_maximized() {
+        window.zoom_window();
+        return;
+    }
+    if let Ok(handle) = window.window_handle()
+        && let RawWindowHandle::Win32(win32) = handle.as_raw()
+    {
+        unsafe extern "system" {
+            fn ShowWindowAsync(hwnd: *mut core::ffi::c_void, n_cmd_show: i32) -> i32;
+        }
+        const SW_RESTORE: i32 = 9;
+        let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+        unsafe {
+            ShowWindowAsync(hwnd, SW_RESTORE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_maximize(window: &mut Window) {
+    window.zoom_window();
 }
 
 pub struct OopsHelper {
@@ -1236,10 +1317,10 @@ impl OopsHelper {
             .collect()
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> Div {
+    fn render_titlebar(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
         div()
             .flex_none()
-            .h(px(38.))
+            .h(px(40.))
             .w_full()
             .flex()
             .flex_row()
@@ -1296,25 +1377,22 @@ impl OopsHelper {
                     .flex_row()
                     .items_center()
                     .gap(px(2.))
-                    .pr(px(6.))
+                    .pr(px(12.))
                     .child(window_button(
                         "titlebar-min",
-                        "—",
-                        WindowControlArea::Min,
+                        WindowGlyph::Minimize,
                         false,
                         cx.listener(|_, _, window, _| window.minimize_window()),
                     ))
                     .child(window_button(
                         "titlebar-max",
-                        "□",
-                        WindowControlArea::Max,
+                        WindowGlyph::Maximize { restore: maximized },
                         false,
-                        cx.listener(|_, _, window, _| window.zoom_window()),
+                        cx.listener(|_, _, window, _| toggle_maximize(window)),
                     ))
                     .child(window_button(
                         "titlebar-close",
-                        "✕",
-                        WindowControlArea::Close,
+                        WindowGlyph::Close,
                         true,
                         cx.listener(|this, _, window, cx| this.request_close(window, cx)),
                     )),
@@ -2487,7 +2565,8 @@ impl OopsHelper {
 }
 
 impl Render for OopsHelper {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let maximized = window.is_maximized();
         div()
             .size_full()
             .flex()
@@ -2495,7 +2574,7 @@ impl Render for OopsHelper {
             .bg(rgb(theme::FRAME))
             .text_color(rgb(theme::TEXT))
             .text_size(px(13.))
-            .child(self.render_titlebar(cx))
+            .child(self.render_titlebar(maximized, cx))
             .child(
                 div()
                     .flex_1()

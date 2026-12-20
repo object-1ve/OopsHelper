@@ -32,6 +32,10 @@ fn main() {
                     this.set_window_handle(handle);
                     this
                 });
+                view.update(cx, |_, cx| {
+                    cx.observe_window_bounds(window, |_, _, cx| cx.notify())
+                        .detach();
+                });
                 let entity = view.clone();
                 window.on_window_should_close(cx, move |_window, cx| {
                     entity.update(cx, |this, cx| this.request_should_close(cx))
