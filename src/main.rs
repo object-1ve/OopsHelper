@@ -3,6 +3,7 @@
 mod app;
 mod github;
 mod input;
+mod omp;
 mod theme;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};

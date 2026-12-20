@@ -1,4 +1,6 @@
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
+use std::time::Duration;
 
 use gpui::{
     App, ClickEvent, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle, Stateful, Window,
@@ -8,10 +10,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::github::{self, FetchResult, Issue};
 use crate::input::TextInput;
+use crate::omp::{self, RunControl, RunStatus};
 use crate::theme;
 
 const PAGE_SIZE: u32 = 50;
-const DEFAULT_REPO: &str = "zed-industries/zed";
+const DEFAULT_REPO: &str = "object-1ve/OopsEditor";
+/// Placeholder defaults used during early development; ignored when loading saved config.
+const LEGACY_DEFAULT_REPOS: [&str; 1] = ["zed-industries/zed"];
+
+fn initial_repo(saved: Option<String>) -> String {
+    saved
+        .and_then(|repo| github::normalize_repo(&repo))
+        .filter(|repo| !LEGACY_DEFAULT_REPOS.contains(&repo.as_str()))
+        .unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StateFilter {
@@ -52,6 +64,36 @@ impl StateFilter {
 struct SavedConfig {
     repo: Option<String>,
     state: Option<String>,
+    local_repo_dir: Option<String>,
+    auto_dispatch: Option<bool>,
+}
+
+struct RunEntry {
+    issue: Issue,
+    repo_dir: PathBuf,
+    status: RunStatus,
+    output: String,
+    exit_code: Option<i32>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    log_path: Option<PathBuf>,
+    control: Option<RunControl>,
+}
+
+impl RunEntry {
+    fn queued(issue: Issue, repo_dir: PathBuf) -> Self {
+        Self {
+            issue,
+            repo_dir,
+            status: RunStatus::Queued,
+            output: String::new(),
+            exit_code: None,
+            started_at: None,
+            finished_at: None,
+            log_path: None,
+            control: None,
+        }
+    }
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -79,6 +121,80 @@ fn short_date(iso: &str) -> String {
     match iso.get(0..10) {
         Some(date) if date.len() == 10 => date.to_string(),
         _ => iso.to_string(),
+    }
+}
+
+fn sanitize_key(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("OopsHelper"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+fn artifact_paths(repo: &str, number: u64) -> (PathBuf, PathBuf) {
+    let base = data_dir();
+    let stem = format!("{}_issue-{number}", sanitize_key(repo));
+    (
+        base.join("prompts").join(format!("{stem}.md")),
+        base.join("logs").join(format!("{stem}.log")),
+    )
+}
+
+fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("请先在左侧填写本地仓库路径（Git 仓库根目录）".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_dir() {
+        return Err(format!("本地仓库路径不存在：{trimmed}"));
+    }
+    if !path.join(".git").exists() {
+        return Err(format!("该目录不是 Git 仓库（缺少 .git）：{trimmed}"));
+    }
+    Ok(path)
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|line| {
+            if line.chars().count() > 220 {
+                let mut clipped: String = line.chars().take(220).collect();
+                clipped.push('…');
+                clipped
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect()
+}
+
+fn run_status_style(status: RunStatus) -> (&'static str, u32) {
+    match status {
+        RunStatus::Queued => ("排队中", theme::TEXT_MUTED),
+        RunStatus::Running => ("omp 修复中", theme::ACCENT),
+        RunStatus::Done => ("已修复", theme::OPEN),
+        RunStatus::Failed => ("修复失败", theme::ERROR),
+        RunStatus::Stopped => ("已停止", theme::TEXT_MUTED),
     }
 }
 
@@ -213,7 +329,15 @@ pub struct OopsHelper {
     repo_input: Entity<TextInput>,
     token_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
+    repo_dir_input: Entity<TextInput>,
     env_token: Option<String>,
+
+    omp_program: String,
+    auto_dispatch: bool,
+    dispatch_error: Option<String>,
+    runs: HashMap<(String, u64), RunEntry>,
+    queue: VecDeque<(String, u64)>,
+    active_run: Option<(String, u64)>,
 
     state_filter: StateFilter,
     repo: String,
@@ -235,10 +359,7 @@ pub struct OopsHelper {
 impl OopsHelper {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let saved = load_config();
-        let repo = saved
-            .repo
-            .filter(|repo| github::normalize_repo(repo).is_some())
-            .unwrap_or_else(|| DEFAULT_REPO.to_string());
+        let repo = initial_repo(saved.repo);
         let state_filter = match saved.state.as_deref() {
             Some("closed") => StateFilter::Closed,
             Some("all") => StateFilter::All,
@@ -250,20 +371,32 @@ impl OopsHelper {
             .filter(|token| !token.is_empty());
 
         let repo_input = cx.new(|cx| {
-            TextInput::new("owner/repo，如 zed-industries/zed", repo.clone(), cx)
+            TextInput::new("owner/repo，如 object-1ve/OopsEditor", repo.clone(), cx)
         });
         let token_input = cx.new(|cx| {
             TextInput::new_secret("可选 · 仅本次会话 · 提高限流配额", "", cx)
         });
         let filter_input =
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
+        let local_repo_dir = saved.local_repo_dir.unwrap_or_default();
+        let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
+        let repo_dir_input = cx.new(|cx| {
+            TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
+        });
         cx.observe(&filter_input, |_, _, cx| cx.notify()).detach();
 
         let mut this = Self {
             repo_input,
             token_input,
             filter_input,
+            repo_dir_input,
             env_token,
+            omp_program: omp::resolve_omp_program(),
+            auto_dispatch,
+            dispatch_error: None,
+            runs: HashMap::new(),
+            queue: VecDeque::new(),
+            active_run: None,
             state_filter,
             repo,
             issues: Vec::new(),
@@ -306,13 +439,13 @@ impl OopsHelper {
         let Some(path) = config_path() else {
             return;
         };
-        let state_filter = self.state_filter;
-        let _ = state_filter;
+        let local_repo_dir = self.repo_dir_input.read(cx).content().trim().to_string();
         let config = SavedConfig {
             repo: Some(self.repo.clone()),
             state: Some(self.state_filter.query().to_string()),
+            local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
+            auto_dispatch: Some(self.auto_dispatch),
         };
-        let _ = cx;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -344,6 +477,7 @@ impl OopsHelper {
         self.issues.clear();
         self.selected_id = None;
         self.error = None;
+        self.dispatch_error = None;
         self.loading = true;
         self.loading_more = false;
         self.has_more = false;
@@ -379,6 +513,7 @@ impl OopsHelper {
                         }
                         this.last_loaded = Some(now_hms());
                         this.save_config(cx);
+                        this.auto_dispatch_pending(cx);
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -425,6 +560,7 @@ impl OopsHelper {
                             }
                         }
                         this.last_loaded = Some(now_hms());
+                        this.auto_dispatch_pending(cx);
                     }
                     Err(err) => {
                         this.error = Some(err);
@@ -447,8 +583,214 @@ impl OopsHelper {
 
     fn select_issue(&mut self, id: u64, cx: &mut Context<Self>) {
         self.selected_id = Some(id);
+        self.dispatch_error = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
+    }
+
+    fn current_repo_dir(&self, cx: &mut Context<Self>) -> Result<PathBuf, String> {
+        let raw = self.repo_dir_input.read(cx).content().to_string();
+        validate_local_repo(&raw)
+    }
+
+    fn toggle_auto_dispatch(&mut self, cx: &mut Context<Self>) {
+        self.auto_dispatch = !self.auto_dispatch;
+        if self.auto_dispatch {
+            self.auto_dispatch_pending(cx);
+        } else {
+            self.dispatch_error = None;
+        }
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    /// Enqueue every currently loaded open issue that has no run yet (auto-dispatch mode).
+    fn auto_dispatch_pending(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_dispatch {
+            return;
+        }
+        let repo_dir = match self.current_repo_dir(cx) {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.dispatch_error = Some(format!("自动派发已暂停：{message}"));
+                return;
+            }
+        };
+        let repo = self.repo.clone();
+        let candidates: Vec<Issue> = self
+            .issues
+            .iter()
+            .filter(|issue| issue.state == "open")
+            .cloned()
+            .collect();
+        let mut added = 0usize;
+        for issue in candidates {
+            let key = (repo.clone(), issue.number);
+            if self.runs.contains_key(&key) {
+                continue;
+            }
+            self.runs
+                .insert(key.clone(), RunEntry::queued(issue, repo_dir.clone()));
+            self.queue.push_back(key);
+            added += 1;
+        }
+        if added > 0 {
+            self.dispatch_error = None;
+            self.pump_queue(cx);
+        }
+    }
+
+    fn dispatch_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(issue) = self
+            .issues
+            .iter()
+            .find(|issue| issue.number == number)
+            .cloned()
+        else {
+            return;
+        };
+        let key = (self.repo.clone(), number);
+        if self
+            .runs
+            .get(&key)
+            .is_some_and(|entry| entry.status.is_active())
+        {
+            return;
+        }
+        let repo_dir = match self.current_repo_dir(cx) {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.dispatch_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        self.dispatch_error = None;
+        self.runs.insert(key.clone(), RunEntry::queued(issue, repo_dir));
+        self.queue.push_back(key);
+        self.save_config(cx);
+        self.pump_queue(cx);
+        cx.notify();
+    }
+
+    fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        if self.active_run.is_some() {
+            return;
+        }
+        let program = self.omp_program.clone();
+        while let Some(key) = self.queue.pop_front() {
+            let prepared = {
+                let Some(entry) = self.runs.get_mut(&key) else {
+                    continue;
+                };
+                if entry.status != RunStatus::Queued {
+                    continue;
+                }
+                let (repo, number) = (key.0.clone(), key.1);
+                let issue = entry.issue.clone();
+                let repo_dir = entry.repo_dir.clone();
+                let (prompt_path, log_path) = artifact_paths(&repo, number);
+                let prompt = omp::build_prompt(&repo, &issue);
+
+                if let Some(parent) = prompt_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Some(parent) = log_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(err) = std::fs::write(&prompt_path, prompt) {
+                    entry.status = RunStatus::Failed;
+                    entry.output = format!("写入提示词文件失败：{err}");
+                    entry.finished_at = Some(omp::hms_now());
+                    continue;
+                }
+
+                match omp::spawn_run(&program, &repo_dir, &prompt_path, Some(&log_path)) {
+                    Ok(control) => {
+                        entry.status = RunStatus::Running;
+                        entry.started_at = Some(omp::hms_now());
+                        entry.log_path = Some(log_path);
+                        entry.control = Some(control.clone());
+                        Some(control)
+                    }
+                    Err(err) => {
+                        entry.status = RunStatus::Failed;
+                        entry.output = err;
+                        entry.finished_at = Some(omp::hms_now());
+                        None
+                    }
+                }
+            };
+
+            if let Some(control) = prepared {
+                self.active_run = Some(key.clone());
+                self.spawn_poll_task(key, control, cx);
+                cx.notify();
+                return;
+            }
+        }
+    }
+
+    fn spawn_poll_task(
+        &mut self,
+        key: (String, u64),
+        control: RunControl,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let snapshot = control.snapshot();
+                let finished = !snapshot.status.is_active();
+                let updated = this.update(cx, |this, cx| {
+                    if let Some(entry) = this.runs.get_mut(&key) {
+                        entry.status = snapshot.status;
+                        entry.output = snapshot.output;
+                        entry.exit_code = snapshot.exit_code;
+                        if let Some(finished_at) = snapshot.finished_at {
+                            entry.finished_at = Some(finished_at);
+                        }
+                    }
+                    if finished {
+                        this.active_run = None;
+                        this.pump_queue(cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn stop_run(&mut self, number: u64, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(entry) = self.runs.get_mut(&key) else {
+            return;
+        };
+        match entry.status {
+            RunStatus::Queued => {
+                entry.status = RunStatus::Stopped;
+                entry.finished_at = Some(omp::hms_now());
+                self.queue.retain(|queued| queued != &key);
+                cx.notify();
+            }
+            RunStatus::Running => {
+                if let Some(control) = entry.control.clone() {
+                    control.cancel();
+                }
+                if !entry.output.is_empty() {
+                    entry.output.push('\n');
+                }
+                entry.output.push_str("[已请求停止 omp]");
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     fn visible_issues<'a>(&'a self, cx: &mut Context<Self>) -> Vec<&'a Issue> {
@@ -584,7 +926,7 @@ impl OopsHelper {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child("GitHub Issues"),
+                            .child("Issue → omp 修复"),
                     ),
             )
             .child(
@@ -688,6 +1030,48 @@ impl OopsHelper {
             "TOKEN（可选 · 仅本次会话）"
         };
 
+        let auto_box = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if self.auto_dispatch {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .bg(if self.auto_dispatch {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::POPUP)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::ON_ACCENT))
+            .child(if self.auto_dispatch { "✓" } else { "" });
+
+        let auto_row = div()
+            .id("auto-dispatch-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_dispatch(cx)))
+            .child(auto_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child("自动派发 open issue 到 omp"),
+            );
+
         let controls = div()
             .flex_none()
             .px(px(14.))
@@ -704,14 +1088,37 @@ impl OopsHelper {
             .child(fetch_button)
             .child(div().h(px(2.)))
             .child(state_tabs)
-            .child(self.filter_input.clone());
+            .child(self.filter_input.clone())
+            .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
+            .child(field_label("本地仓库路径（OMP 工作目录）"))
+            .child(self.repo_dir_input.clone())
+            .child(auto_row)
+            .child(
+                div()
+                    .px(px(2.))
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("omp: {}", self.omp_program)),
+            )
+            .when(self.dispatch_error.is_some(), |element| {
+                element.child(
+                    div()
+                        .px(px(2.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(self.dispatch_error.clone().unwrap_or_default()),
+                )
+            });
 
         // Issue list.
         let list_content: Div = if visible.is_empty() {
             let message = if self.loading {
                 "正在拉取 issues…"
             } else if self.issues.is_empty() {
-                "还没有内容。检查仓库名后点击刷新。"
+                "没有可用 issue（PR 已过滤）。检查仓库名后点击刷新。"
             } else {
                 "当前筛选没有匹配的 issue。"
             };
@@ -731,6 +1138,13 @@ impl OopsHelper {
                         .as_ref()
                         .map(|user| user.login.as_str())
                         .unwrap_or("unknown");
+                    let run_status = self
+                        .runs
+                        .get(&(self.repo.clone(), issue.number))
+                        .map(|entry| entry.status);
+                    let (run_label, run_color) = run_status
+                        .map(run_status_style)
+                        .unwrap_or(("", theme::TEXT_DIM));
 
                     div()
                         .id(("issue-row", issue.number))
@@ -798,7 +1212,17 @@ impl OopsHelper {
                                     let color =
                                         parse_hex_color(label.color.as_deref().unwrap_or(""));
                                     div().size(px(6.)).rounded_full().bg(rgb(color))
-                                })),
+                                }))
+                                .when(run_status.is_some(), |element| {
+                                    element.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(run_color))
+                                            .child(run_label),
+                                    )
+                                }),
                         )
                 }),
             )
@@ -909,6 +1333,64 @@ impl OopsHelper {
             .border_color(rgb(theme::BORDER));
 
         if let Some(issue) = selected {
+            let issue_number = issue.number;
+            let run_status = self
+                .runs
+                .get(&(self.repo.clone(), issue_number))
+                .map(|entry| entry.status);
+            let dispatch_label = match run_status {
+                Some(RunStatus::Queued) => "排队中…",
+                Some(RunStatus::Running) => "omp 修复中…",
+                Some(_) => "重新派发",
+                None => "交给 omp 修复",
+            };
+            let dispatch_disabled =
+                matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
+            let stop_visible =
+                matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
+
+            let mut dispatch_button = div()
+                .id("dispatch-button")
+                .flex_none()
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD);
+            if dispatch_disabled {
+                dispatch_button = dispatch_button
+                    .bg(rgb(theme::POPUP))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .text_color(rgb(theme::TEXT_MUTED));
+            } else {
+                dispatch_button = dispatch_button
+                    .bg(rgb(theme::ACCENT_FILL))
+                    .text_color(rgb(theme::ON_ACCENT))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.dispatch_issue(issue_number, cx)),
+                    );
+            }
+            let dispatch_button = dispatch_button.child(dispatch_label);
+
+            let stop_button = div()
+                .id("stop-button")
+                .flex_none()
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(theme::BORDER))
+                .bg(rgb(theme::CARD))
+                .text_size(px(12.))
+                .text_color(rgb(theme::ERROR))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::HOVER)))
+                .child("停止")
+                .on_click(cx.listener(move |this, _, _, cx| this.stop_run(issue_number, cx)));
+
             bar.child(
                 div()
                     .flex()
@@ -944,33 +1426,43 @@ impl OopsHelper {
             )
             .child(
                 div()
-                    .id("open-on-github")
                     .flex_none()
                     .ml(px(12.))
-                    .px(px(10.))
-                    .py(px(5.))
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::CARD))
-                    .text_size(px(12.))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .cursor_pointer()
-                    .hover(|style| {
-                        style
-                            .bg(rgb(theme::HOVER))
-                            .text_color(rgb(theme::ACCENT))
-                            .border_color(rgb(theme::ACCENT_FILL))
-                    })
-                    .child("在 GitHub 打开 ↗")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(url) = this.selected_issue().map(|issue| issue.html_url.clone())
-                        {
-                            cx.open_url(&url);
-                        }
-                    })),
+                    .gap(px(8.))
+                    .when(stop_visible, |element| element.child(stop_button))
+                    .child(dispatch_button)
+                    .child(
+                        div()
+                            .id("open-on-github")
+                            .flex_none()
+                            .px(px(10.))
+                            .py(px(5.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .bg(rgb(theme::CARD))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style
+                                    .bg(rgb(theme::HOVER))
+                                    .text_color(rgb(theme::ACCENT))
+                                    .border_color(rgb(theme::ACCENT_FILL))
+                            })
+                            .child("在 GitHub 打开 ↗")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(url) =
+                                    this.selected_issue().map(|issue| issue.html_url.clone())
+                                {
+                                    cx.open_url(&url);
+                                }
+                            })),
+                    ),
             )
         } else {
             bar.child(
@@ -1011,7 +1503,167 @@ impl OopsHelper {
         }
     }
 
-    fn render_detail(&self, issue: &Issue) -> Div {
+    fn render_run_card(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
+        let key = (self.repo.clone(), issue.number);
+        let run = self.runs.get(&key);
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(rgb(theme::CARD))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT));
+
+        let status_info = run.map(|entry| run_status_style(entry.status));
+        let exit_info = run.and_then(|entry| entry.exit_code);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("OMP 自动修复"),
+                    )
+                    .when(status_info.is_some(), |element| {
+                        let (label, color) = status_info.unwrap_or(("", theme::TEXT_MUTED));
+                        element.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(rgba((color << 8) | 0x1F))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(color))
+                                .child(label),
+                        )
+                    }),
+            )
+            .when(exit_info.is_some(), |element| {
+                let code = exit_info.unwrap_or(0);
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(if code == 0 {
+                            theme::OPEN
+                        } else {
+                            theme::ERROR
+                        }))
+                        .child(format!("退出码 {code}")),
+                )
+            });
+        card = card.child(header);
+
+        if let Some(entry) = run {
+            let mut parts = vec![format!("分支 oopshelper/issue-{}", issue.number)];
+            if entry.status == RunStatus::Queued {
+                parts.push("排队等待本地 omp".to_string());
+            } else {
+                if let Some(started) = &entry.started_at {
+                    parts.push(format!("开始 {started}"));
+                }
+                if let Some(finished) = &entry.finished_at {
+                    parts.push(format!("结束 {finished}"));
+                }
+            }
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(parts.join(" · ")),
+            );
+
+            let lines = tail_lines(&entry.output, 12);
+            if lines.is_empty() {
+                let placeholder = if entry.status == RunStatus::Queued {
+                    "等待队列执行…"
+                } else {
+                    "等待 omp 输出…"
+                };
+                card = card.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::FRAME))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(placeholder),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::FRAME))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .font_family("Consolas")
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::TEXT))
+                        .children(lines.into_iter().map(|line| div().w_full().child(line))),
+                );
+            }
+            if let Some(log_path) = &entry.log_path {
+                card = card.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(format!("完整日志：{}", log_path.to_string_lossy())),
+                );
+            }
+        } else {
+            if let Some(error) = &self.dispatch_error {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(error.clone()),
+                );
+            }
+            let repo_dir_text = self.repo_dir_input.read(cx).content().trim().to_string();
+            let hint = if repo_dir_text.is_empty() {
+                "尚未配置本地仓库。请在左侧填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
+                    .to_string()
+            } else {
+                format!(
+                    "尚未派发。点击右上角「交给 omp 修复」后，omp 会在本地仓库创建并切换分支 oopshelper/issue-{} 进行修复（不会执行 git push）。",
+                    issue.number
+                )
+            };
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(hint),
+            );
+        }
+
+        card
+    }
+
+    fn render_detail(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
         let author = issue
             .user
             .as_ref()
@@ -1118,6 +1770,7 @@ impl OopsHelper {
                     )
                     .child(meta_row)
                     .when(!issue.labels.is_empty(), |element| element.child(labels_row))
+                    .child(self.render_run_card(issue, cx))
                     .child(div().h(px(1.)).w_full().bg(rgb(theme::BORDER)).my(px(2.)))
                     .child(body_card)
                             .child(
@@ -1245,6 +1898,14 @@ impl OopsHelper {
                 .child(error.clone())
         } else {
             let mut parts = Vec::new();
+            if let Some((repo, number)) = &self.active_run {
+                if repo == &self.repo {
+                    parts.push(format!("omp 修复中 #{number}"));
+                }
+            }
+            if self.auto_dispatch {
+                parts.push("自动派发 ON".to_string());
+            }
             if let Some((remaining, limit)) = self.rate {
                 parts.push(format!("API {remaining}/{limit}"));
             }
@@ -1279,7 +1940,7 @@ impl OopsHelper {
             if self.issues.is_empty() {
                 self.render_error(error, cx)
             } else if let Some(issue) = selected {
-                self.render_detail(issue)
+                self.render_detail(issue, cx)
             } else {
                 self.render_empty("选择一个 Issue", "从左侧列表选择 issue，查看正文、标签与时间信息。")
             }
@@ -1289,11 +1950,11 @@ impl OopsHelper {
             } else {
                 self.render_empty(
                     "没有可显示的 Issue",
-                    "试试切换 Open / Closed / All，或检查仓库名后点击刷新。",
+                    "该仓库当前没有 issue（PR 已过滤）；可切换 Closed / All 或点击刷新。",
                 )
             }
         } else if let Some(issue) = selected {
-            self.render_detail(issue)
+            self.render_detail(issue, cx)
         } else {
             self.render_empty("选择一个 Issue", "从左侧列表选择 issue，查看正文、标签与时间信息。")
         };
@@ -1383,5 +2044,50 @@ mod tests {
     fn short_date_keeps_only_the_date() {
         assert_eq!(short_date("2026-12-20T07:07:00Z"), "2026-12-20");
         assert_eq!(short_date(""), "");
+    }
+
+    #[test]
+    fn tail_lines_returns_bounded_tail() {
+        let text = (0..20)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = tail_lines(&text, 5);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "line 15");
+        assert_eq!(lines[4], "line 19");
+        assert!(tail_lines("", 5).is_empty());
+    }
+
+    #[test]
+    fn initial_repo_defaults_to_oops_editor() {
+        assert_eq!(initial_repo(None), "object-1ve/OopsEditor");
+        assert_eq!(
+            initial_repo(Some("zed-industries/zed".into())),
+            "object-1ve/OopsEditor"
+        );
+        assert_eq!(
+            initial_repo(Some("https://github.com/object-1ve/OopsEditor".into())),
+            "object-1ve/OopsEditor"
+        );
+        assert_eq!(
+            initial_repo(Some("https://github.com/foo/bar/".into())),
+            "foo/bar"
+        );
+    }
+
+    #[test]
+    fn validates_local_repo_path() {
+        assert!(validate_local_repo("").is_err());
+        assert!(validate_local_repo("D:\\definitely-not-a-real-path-oopshelper").is_err());
+
+        let dir = std::env::temp_dir().join(format!("oopshelper-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_local_repo(dir.to_string_lossy().as_ref()).is_err());
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let quoted = format!("\"{}\"", dir.to_string_lossy());
+        assert_eq!(validate_local_repo(&quoted).unwrap(), dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
