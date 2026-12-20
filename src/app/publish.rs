@@ -1,22 +1,42 @@
-//! Publish actions: merge the issue branch, tag/push, reply to the issue and
-//! optionally close it. All GitHub writes and git pushes happen only after an
-//! explicit user confirmation.
+//! Publish actions: merge one or more issue branches, create a single tag per
+//! release, push, reply to every issue and optionally close them. All GitHub
+//! writes and git pushes happen only after an explicit user confirmation.
 
-use gpui::{Context, prelude::*};
+use std::path::PathBuf;
+
+use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
 use super::widgets::now_hms;
-use super::{OopsHelper, PublishAction, PublishConfirm};
-use crate::github;
+use super::{OopsHelper, PublishAction, PublishConfirm, RunEntry};
+use crate::github::{self, CommentInfo};
 use crate::omp::RunStatus;
-use crate::publish::{self, PublishProgress, PublishRequest};
+use crate::publish::{self, PublishBatchRequest, PublishItem};
+use crate::theme;
+
+/// UI-side progress for a single run entry (shared base/tag + per-issue results).
+#[derive(Default)]
+struct EntryProgress {
+    base_branch: Option<String>,
+    commit_hash: Option<String>,
+    tag: Option<String>,
+    comment: Option<CommentInfo>,
+    closed: bool,
+}
 
 impl OopsHelper {
-    fn publish_token_missing(&mut self, key: &(String, u64)) {
-        if let Some(entry) = self.runs.get_mut(key) {
-            entry.publish_error = Some(
-                "发布需要 GitHub Token：请在右上角设置中填写 Token 或设置 GITHUB_TOKEN 环境变量。"
-                    .to_string(),
-            );
+    /// A run that can be included in a publish (done, idle, not yet replied).
+    pub(super) fn run_publishable(entry: &RunEntry) -> bool {
+        entry.status == RunStatus::Done && !entry.publishing && entry.comment_url.is_none()
+    }
+
+    fn publish_token_missing(&mut self, keys: &[(String, u64)]) {
+        for key in keys {
+            if let Some(entry) = self.runs.get_mut(key) {
+                entry.publish_error = Some(
+                    "操作需要 GitHub Token：请在右上角设置中填写 Token 或设置 GITHUB_TOKEN 环境变量。"
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -25,18 +45,19 @@ impl OopsHelper {
         let Some(entry) = self.runs.get(&key) else {
             return;
         };
-        if entry.status != RunStatus::Done || entry.publishing || entry.comment_url.is_some() {
+        if !Self::run_publishable(entry) {
             return;
         }
         if self.current_token().is_none() {
-            self.publish_token_missing(&key);
+            self.publish_token_missing(&[key]);
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: key.0,
-            number,
+            repo: self.repo.clone(),
+            numbers: vec![number],
             action: PublishAction::Publish { close },
+            batch: false,
         });
         cx.notify();
     }
@@ -50,14 +71,135 @@ impl OopsHelper {
             return;
         }
         if self.current_token().is_none() {
-            self.publish_token_missing(&key);
+            self.publish_token_missing(&[key]);
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: key.0,
-            number,
+            repo: self.repo.clone(),
+            numbers: vec![number],
             action: PublishAction::CloseOnly,
+            batch: false,
+        });
+        cx.notify();
+    }
+
+    /// Batch selection: tick / untick an issue in the sidebar.
+    pub(super) fn toggle_batch_select(&mut self, number: u64, cx: &mut Context<Self>) {
+        if !self.batch_selected.insert(number) {
+            self.batch_selected.remove(&number);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_all_publishable(&mut self, cx: &mut Context<Self>) {
+        for number in self.publishable_numbers_for_repo() {
+            self.batch_selected.insert(number);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn clear_batch_selection(&mut self, cx: &mut Context<Self>) {
+        self.batch_selected.clear();
+        cx.notify();
+    }
+
+    /// Publishable (done, unpublished) runs of the current repo, sorted.
+    pub(super) fn publishable_numbers_for_repo(&self) -> Vec<u64> {
+        let mut numbers: Vec<u64> = self
+            .runs
+            .iter()
+            .filter(|((repo, _), entry)| repo == &self.repo && Self::run_publishable(entry))
+            .map(|((_, number), _)| *number)
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    /// Selected issues of the current repo that can be published now.
+    pub(super) fn batch_publishable_numbers(&self) -> Vec<u64> {
+        let mut numbers: Vec<u64> = self
+            .batch_selected
+            .iter()
+            .copied()
+            .filter(|number| {
+                self.runs
+                    .get(&(self.repo.clone(), *number))
+                    .is_some_and(Self::run_publishable)
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    pub(super) fn issue_is_open(&self, number: u64) -> bool {
+        if let Some(issue) = self.issues.iter().find(|issue| issue.number == number) {
+            return issue.state == "open";
+        }
+        self.runs
+            .get(&(self.repo.clone(), number))
+            .is_some_and(|entry| entry.issue.state == "open")
+    }
+
+    /// Selected open issues of the current repo that can be closed now.
+    pub(super) fn batch_closable_numbers(&self) -> Vec<u64> {
+        let mut numbers: Vec<u64> = self
+            .batch_selected
+            .iter()
+            .copied()
+            .filter(|number| {
+                self.runs
+                    .get(&(self.repo.clone(), *number))
+                    .is_some_and(|entry| !entry.publishing && entry.closed_at.is_none())
+                    && self.issue_is_open(*number)
+            })
+            .collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
+    pub(super) fn begin_batch_publish(&mut self, close: bool, cx: &mut Context<Self>) {
+        let numbers = self.batch_publishable_numbers();
+        if numbers.is_empty() {
+            return;
+        }
+        if self.current_token().is_none() {
+            let keys: Vec<(String, u64)> = numbers
+                .iter()
+                .map(|number| (self.repo.clone(), *number))
+                .collect();
+            self.publish_token_missing(&keys);
+            cx.notify();
+            return;
+        }
+        self.publish_confirm = Some(PublishConfirm {
+            repo: self.repo.clone(),
+            numbers,
+            action: PublishAction::Publish { close },
+            batch: true,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn begin_batch_close(&mut self, cx: &mut Context<Self>) {
+        let numbers = self.batch_closable_numbers();
+        if numbers.is_empty() {
+            return;
+        }
+        if self.current_token().is_none() {
+            let keys: Vec<(String, u64)> = numbers
+                .iter()
+                .map(|number| (self.repo.clone(), *number))
+                .collect();
+            self.publish_token_missing(&keys);
+            cx.notify();
+            return;
+        }
+        self.publish_confirm = Some(PublishConfirm {
+            repo: self.repo.clone(),
+            numbers,
+            action: PublishAction::CloseOnly,
+            batch: true,
         });
         cx.notify();
     }
@@ -67,7 +209,166 @@ impl OopsHelper {
         cx.notify();
     }
 
-    fn apply_publish_progress(&mut self, key: &(String, u64), progress: PublishProgress) {
+    /// Modal confirmation for batch publish / batch close (single-issue
+    /// confirms render inline in the run card instead).
+    pub(super) fn render_batch_confirm(&self, cx: &mut Context<Self>) -> Div {
+        let Some(confirm) = self
+            .publish_confirm
+            .as_ref()
+            .filter(|confirm| confirm.batch)
+        else {
+            return div();
+        };
+        let repo = confirm.repo.clone();
+        let numbers = confirm.numbers.clone();
+        let action = confirm.action;
+
+        let (title, description, confirm_label, confirm_bg, confirm_hover) = match action {
+            PublishAction::Publish { close } => (
+                if close {
+                    "确认批量发布并关闭"
+                } else {
+                    "确认批量发布"
+                },
+                format!(
+                    "将依次把 {} 个修复分支合并到主分支，推送并只创建一个 v* 标签（触发一次打包 Action），然后回复每个 issue（附带各自 commit hash 与同一个标签）{}。",
+                    numbers.len(),
+                    if close { "，并关闭这些 issue" } else { "" }
+                ),
+                if close { "确认发布并关闭" } else { "确认发布" },
+                theme::ACCENT_FILL,
+                theme::ACCENT_FILL_HOVER,
+            ),
+            PublishAction::CloseOnly => (
+                "确认批量关闭 Issue",
+                format!(
+                    "将关闭以下 {} 个 issue（state_reason: completed）。",
+                    numbers.len()
+                ),
+                "确认关闭",
+                theme::CLOSED,
+                theme::CLOSED,
+            ),
+        };
+
+        let mut items = div().flex().flex_col().gap(px(4.));
+        for number in &numbers {
+            let title_text = self
+                .runs
+                .get(&(repo.clone(), *number))
+                .map(|entry| entry.issue.title.clone())
+                .or_else(|| {
+                    self.issues
+                        .iter()
+                        .find(|issue| issue.number == *number)
+                        .map(|issue| issue.title.clone())
+                })
+                .unwrap_or_default();
+            items = items.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!("#{number}")),
+                    )
+                    .child(div().min_w(px(0.)).truncate().child(title_text)),
+            );
+        }
+
+        div()
+            .occlude()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000059))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.cancel_publish_confirm(cx)),
+            )
+            .child(
+                div()
+                    .w(px(480.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .p(px(18.))
+                    .rounded(px(10.))
+                    .bg(rgb(theme::POPUP))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_BRIGHT))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(description),
+                    )
+                    .child(items)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("cancel-batch-confirm")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .bg(rgb(theme::CARD))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                                    .child("取消")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_publish_confirm(cx)
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-batch-button")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(confirm_bg))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ON_ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(confirm_hover)))
+                                    .child(confirm_label)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_publish(cx)
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
+    fn apply_publish_progress(&mut self, key: &(String, u64), progress: EntryProgress) {
         let mut closed = false;
         if let Some(entry) = self.runs.get_mut(key) {
             if let Some(base) = progress.base_branch {
@@ -99,57 +400,80 @@ impl OopsHelper {
         }
     }
 
-    /// Execute the confirmed publish / close action.
+    /// Execute the confirmed publish / close action (single or batch).
     pub(super) fn confirm_publish(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.publish_confirm.take() else {
             return;
         };
-        let key = (confirm.repo.clone(), confirm.number);
+        let repo = confirm.repo.clone();
+        let numbers = confirm.numbers.clone();
         let Some(token) = self.current_token() else {
-            self.publish_token_missing(&key);
+            let keys: Vec<(String, u64)> = numbers
+                .iter()
+                .map(|number| (repo.clone(), *number))
+                .collect();
+            self.publish_token_missing(&keys);
             cx.notify();
             return;
         };
 
         match confirm.action {
             PublishAction::CloseOnly => {
-                let Some(entry) = self.runs.get(&key) else {
-                    return;
-                };
-                if entry.publishing || entry.closed_at.is_some() {
+                let mut targets = Vec::new();
+                for number in &numbers {
+                    let key = (repo.clone(), *number);
+                    let Some(entry) = self.runs.get(&key) else {
+                        continue;
+                    };
+                    if entry.publishing || entry.closed_at.is_some() {
+                        continue;
+                    }
+                    targets.push(*number);
+                }
+                if targets.is_empty() {
                     return;
                 }
-                let (repo, number) = (confirm.repo.clone(), confirm.number);
-                if let Some(entry) = self.runs.get_mut(&key) {
-                    entry.publishing = true;
-                    entry.publish_error = None;
+                for number in &targets {
+                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), *number)) {
+                        entry.publishing = true;
+                        entry.publish_error = None;
+                    }
                 }
                 self.persist_runs(true);
                 cx.notify();
+                let repo_bg = repo.clone();
                 cx.spawn(async move |this, cx| {
-                    let result = cx
+                    let results = cx
                         .background_spawn(async move {
-                            github::close_issue(&repo, number, &token)
+                            targets
+                                .iter()
+                                .map(|number| {
+                                    (*number, github::close_issue(&repo_bg, *number, &token))
+                                })
+                                .collect::<Vec<_>>()
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        match result {
-                            Ok(()) => {
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publishing = false;
-                                }
-                                this.apply_publish_progress(
-                                    &key,
-                                    PublishProgress {
-                                        closed: true,
-                                        ..Default::default()
-                                    },
-                                );
+                        for (number, result) in results {
+                            let key = (repo.clone(), number);
+                            if let Some(entry) = this.runs.get_mut(&key) {
+                                entry.publishing = false;
                             }
-                            Err(err) => {
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publishing = false;
-                                    entry.publish_error = Some(err);
+                            match result {
+                                Ok(()) => {
+                                    this.apply_publish_progress(
+                                        &key,
+                                        EntryProgress {
+                                            closed: true,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    this.batch_selected.remove(&number);
+                                }
+                                Err(err) => {
+                                    if let Some(entry) = this.runs.get_mut(&key) {
+                                        entry.publish_error = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -160,67 +484,114 @@ impl OopsHelper {
                 .detach();
             }
             PublishAction::Publish { close } => {
-                let Some(entry) = self.runs.get(&key) else {
+                // Owned snapshot of every publishable item in this batch.
+                let mut batch_items: Vec<(u64, String, Option<u64>)> = Vec::new();
+                let mut repo_dir: Option<PathBuf> = None;
+                for number in &numbers {
+                    let key = (repo.clone(), *number);
+                    let Some(entry) = self.runs.get(&key) else {
+                        continue;
+                    };
+                    if !Self::run_publishable(entry) {
+                        continue;
+                    }
+                    repo_dir = Some(entry.repo_dir.clone());
+                    batch_items.push((*number, entry.final_answer.clone(), entry.comment_id));
+                }
+                let Some(repo_dir) = repo_dir else {
                     return;
                 };
-                if entry.status != RunStatus::Done
-                    || entry.publishing
-                    || entry.comment_url.is_some()
-                {
+                if batch_items.is_empty() {
                     return;
                 }
-                let repo = confirm.repo.clone();
-                let number = confirm.number;
-                let repo_dir = entry.repo_dir.clone();
-                let final_answer = entry.final_answer.clone();
-                let existing_comment_id = entry.comment_id;
-                if let Some(entry) = self.runs.get_mut(&key) {
-                    entry.publishing = true;
-                    entry.publish_error = None;
+                for (number, _, _) in &batch_items {
+                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), *number)) {
+                        entry.publishing = true;
+                        entry.publish_error = None;
+                    }
                 }
                 self.persist_runs(true);
                 cx.notify();
+                let repo_bg = repo.clone();
+                let batch_numbers: Vec<u64> =
+                    batch_items.iter().map(|(number, _, _)| *number).collect();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
-                            publish::publish(&PublishRequest {
-                                repo: &repo,
-                                number,
+                            let items: Vec<PublishItem<'_>> = batch_items
+                                .iter()
+                                .map(|(number, answer, existing)| PublishItem {
+                                    number: *number,
+                                    final_answer: answer,
+                                    existing_comment_id: *existing,
+                                })
+                                .collect();
+                            publish::publish_batch(&PublishBatchRequest {
+                                repo: &repo_bg,
                                 repo_dir: &repo_dir,
-                                final_answer: &final_answer,
+                                items,
                                 token: &token,
-                                existing_comment_id,
-                                close_issue: close,
+                                close_issues: close,
                             })
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         match result {
                             Ok(outcome) => {
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publishing = false;
+                                for item in &outcome.items {
+                                    let key = (repo.clone(), item.number);
+                                    this.apply_publish_progress(
+                                        &key,
+                                        EntryProgress {
+                                            base_branch: Some(outcome.base_branch.clone()),
+                                            commit_hash: Some(item.commit_hash.clone()),
+                                            tag: Some(outcome.tag.clone()),
+                                            comment: Some(item.comment.clone()),
+                                            closed: item.closed,
+                                        },
+                                    );
+                                    if let Some(entry) = this.runs.get_mut(&key) {
+                                        entry.publish_error = None;
+                                    }
+                                    this.batch_selected.remove(&item.number);
                                 }
-                                this.apply_publish_progress(
-                                    &key,
-                                    PublishProgress {
-                                        base_branch: Some(outcome.base_branch),
-                                        commit_hash: Some(outcome.commit_hash),
-                                        tag: Some(outcome.tag),
-                                        comment: Some(outcome.comment),
-                                        closed: outcome.closed,
-                                    },
-                                );
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publish_error = None;
+                                for number in &batch_numbers {
+                                    if let Some(entry) = this.runs.get_mut(&(repo.clone(), *number))
+                                    {
+                                        entry.publishing = false;
+                                    }
                                 }
                             }
                             Err(err) => {
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publishing = false;
+                                let base = err.progress.base_branch.clone();
+                                let tag = err.progress.tag.clone();
+                                for item in &err.progress.items {
+                                    let key = (repo.clone(), item.number);
+                                    this.apply_publish_progress(
+                                        &key,
+                                        EntryProgress {
+                                            base_branch: base.clone(),
+                                            commit_hash: item.commit_hash.clone(),
+                                            tag: tag.clone(),
+                                            comment: item.comment.clone(),
+                                            closed: item.closed,
+                                        },
+                                    );
                                 }
-                                this.apply_publish_progress(&key, err.progress);
-                                if let Some(entry) = this.runs.get_mut(&key) {
-                                    entry.publish_error = Some(err.message);
+                                // Mark every unfinished item (comment missing, or close
+                                // missing when requested) with the failure message.
+                                for number in &batch_numbers {
+                                    let key = (repo.clone(), *number);
+                                    let unfinished = this.runs.get(&key).is_some_and(|entry| {
+                                        entry.comment_url.is_none()
+                                            || (close && entry.closed_at.is_none())
+                                    });
+                                    if let Some(entry) = this.runs.get_mut(&key) {
+                                        entry.publishing = false;
+                                        if unfinished {
+                                            entry.publish_error = Some(err.message.clone());
+                                        }
+                                    }
                                 }
                             }
                         }

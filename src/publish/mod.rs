@@ -1,6 +1,8 @@
-//! Publish a completed omp fix: merge the issue branch into the base branch,
-//! push it with a new `v*` tag (which triggers the repo's release/packaging
-//! Action), then reply to the GitHub issue and optionally close it.
+//! Publish completed omp fixes: merge each issue branch into the base branch,
+//! push once with a single new `v*` tag (which triggers the repo's
+//! release/packaging Action), then reply to every issue and optionally close it.
+//!
+//! A batch publish produces exactly one tag for all merged branches.
 
 mod git;
 #[cfg(test)]
@@ -12,53 +14,85 @@ use crate::github::{self, CommentInfo};
 
 use self::git::{detect_base_branch, git, git_net, resolve_tag};
 
-pub struct PublishRequest<'a> {
-    pub repo: &'a str,
+/// One issue to include in a publish (single or batch).
+pub struct PublishItem<'a> {
     pub number: u64,
-    pub repo_dir: &'a Path,
     pub final_answer: &'a str,
-    pub token: &'a str,
     pub existing_comment_id: Option<u64>,
-    pub close_issue: bool,
 }
 
-/// Progress made before a failure, so the UI can persist partial results
-/// (merged commit / pushed tag / posted comment) and retry safely.
+pub struct PublishBatchRequest<'a> {
+    pub repo: &'a str,
+    pub repo_dir: &'a Path,
+    pub items: Vec<PublishItem<'a>>,
+    pub token: &'a str,
+    pub close_issues: bool,
+}
+
+/// Per-issue progress made before a failure, so the UI can persist partial
+/// results (merged commit / posted comment / closed issue) and retry safely.
 #[derive(Debug, Clone, Default)]
-pub struct PublishProgress {
-    pub base_branch: Option<String>,
+pub struct PublishItemProgress {
+    pub number: u64,
     pub commit_hash: Option<String>,
-    pub tag: Option<String>,
     pub comment: Option<CommentInfo>,
     pub closed: bool,
 }
 
+/// Batch progress made before a failure (shared base branch + tag, per-item state).
+#[derive(Debug, Clone, Default)]
+pub struct PublishBatchProgress {
+    pub base_branch: Option<String>,
+    pub tag: Option<String>,
+    pub items: Vec<PublishItemProgress>,
+}
+
 #[derive(Debug)]
-pub struct PublishOutcome {
-    pub base_branch: String,
+pub struct PublishItemOutcome {
+    pub number: u64,
     pub commit_hash: String,
-    pub tag: String,
     pub comment: CommentInfo,
     pub closed: bool,
 }
 
 #[derive(Debug)]
-pub struct PublishError {
-    pub progress: PublishProgress,
+pub struct PublishBatchOutcome {
+    pub base_branch: String,
+    pub tag: String,
+    pub items: Vec<PublishItemOutcome>,
+}
+
+#[derive(Debug)]
+pub struct PublishBatchError {
+    pub progress: PublishBatchProgress,
     pub message: String,
 }
 
-pub fn publish(req: &PublishRequest<'_>) -> Result<PublishOutcome, PublishError> {
-    publish_with_api(&github::api_base(), true, req)
+pub fn publish_batch(req: &PublishBatchRequest<'_>) -> Result<PublishBatchOutcome, PublishBatchError> {
+    publish_batch_with_api(&github::api_base(), true, req)
 }
 
-fn publish_with_api(
+fn publish_batch_with_api(
     api_base: &str,
     use_proxy: bool,
-    req: &PublishRequest<'_>,
-) -> Result<PublishOutcome, PublishError> {
-    let mut progress = PublishProgress::default();
-    let fail = |progress: PublishProgress, message: String| PublishError { progress, message };
+    req: &PublishBatchRequest<'_>,
+) -> Result<PublishBatchOutcome, PublishBatchError> {
+    let mut progress = PublishBatchProgress {
+        items: req
+            .items
+            .iter()
+            .map(|item| PublishItemProgress {
+                number: item.number,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let fail = |progress: PublishBatchProgress, message: String| PublishBatchError { progress, message };
+
+    if req.items.is_empty() {
+        return Err(fail(progress, "没有可发布的 issue".to_string()));
+    }
 
     let repo_dir = req.repo_dir;
     if !repo_dir.is_dir() || !repo_dir.join(".git").exists() {
@@ -78,20 +112,25 @@ fn publish_with_api(
         ));
     }
 
-    let fix_branch = format!("oopshelper/issue-{}", req.number);
-    if let Err(err) = git(
-        repo_dir,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{fix_branch}"),
-        ],
-    ) {
-        return Err(fail(
-            progress,
-            format!("未找到本地修复分支 {fix_branch}：{err}"),
-        ));
+    // Validate every fix branch before touching the working tree.
+    let mut fix_branches = Vec::with_capacity(req.items.len());
+    for item in &req.items {
+        let fix_branch = format!("oopshelper/issue-{}", item.number);
+        if let Err(err) = git(
+            repo_dir,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{fix_branch}"),
+            ],
+        ) {
+            return Err(fail(
+                progress,
+                format!("未找到本地修复分支 {fix_branch}：{err}"),
+            ));
+        }
+        fix_branches.push(fix_branch);
     }
 
     let base_branch = match detect_base_branch(repo_dir) {
@@ -131,23 +170,33 @@ fn publish_with_api(
         }
     }
 
-    if git(repo_dir, &["merge", "--ff-only", &fix_branch]).is_err() {
-        if let Err(message) = git(repo_dir, &["merge", "--no-edit", &fix_branch]) {
-            let _ = git(repo_dir, &["merge", "--abort"]);
-            return Err(fail(
-                progress,
-                format!("合并 {fix_branch} 到 {base_branch} 失败：{message}"),
-            ));
+    // Merge every fix branch into the base branch; each issue's comment points
+    // at that branch's own tip commit (stable across retries), while the single
+    // release tag points at the final base HEAD below.
+    for (index, fix_branch) in fix_branches.iter().enumerate() {
+        if git(repo_dir, &["merge", "--ff-only", fix_branch]).is_err() {
+            if let Err(message) = git(repo_dir, &["merge", "--no-edit", fix_branch]) {
+                let _ = git(repo_dir, &["merge", "--abort"]);
+                return Err(fail(
+                    progress,
+                    format!("合并 {fix_branch} 到 {base_branch} 失败：{message}"),
+                ));
+            }
         }
+        let commit_hash = match git(repo_dir, &["rev-parse", &format!("refs/heads/{fix_branch}")]) {
+            Ok(hash) => hash,
+            Err(message) => return Err(fail(progress, message)),
+        };
+        progress.items[index].commit_hash = Some(commit_hash);
     }
 
-    let commit_hash = match git(repo_dir, &["rev-parse", "HEAD"]) {
+    let final_head = match git(repo_dir, &["rev-parse", "HEAD"]) {
         Ok(hash) => hash,
         Err(message) => return Err(fail(progress, message)),
     };
-    progress.commit_hash = Some(commit_hash.clone());
 
-    let tag = match resolve_tag(repo_dir, &commit_hash, req.token) {
+    // One release tag for the whole batch, pointing at the final base HEAD.
+    let tag = match resolve_tag(repo_dir, &final_head, req.token) {
         Ok(tag) => tag,
         Err(message) => return Err(fail(progress, message)),
     };
@@ -171,45 +220,65 @@ fn publish_with_api(
         return Err(fail(progress, format!("推送标签 {tag} 失败：{message}")));
     }
 
-    let comment_body = build_comment(
-        req.repo,
-        req.number,
-        &base_branch,
-        &commit_hash,
-        &tag,
-        req.final_answer,
-    );
-    let comment = match github::upsert_issue_comment_at(
-        api_base,
-        use_proxy,
-        req.repo,
-        req.number,
-        &comment_body,
-        req.existing_comment_id,
-        req.token,
-    ) {
-        Ok(comment) => comment,
-        Err(message) => return Err(fail(progress, format!("回复 issue 失败：{message}"))),
-    };
-    progress.comment = Some(comment.clone());
+    let mut outcomes = Vec::with_capacity(req.items.len());
+    for (index, item) in req.items.iter().enumerate() {
+        let commit_hash = progress.items[index]
+            .commit_hash
+            .clone()
+            .unwrap_or_default();
+        let comment_body = build_comment(
+            req.repo,
+            item.number,
+            &base_branch,
+            &commit_hash,
+            &tag,
+            item.final_answer,
+        );
+        let comment = match github::upsert_issue_comment_at(
+            api_base,
+            use_proxy,
+            req.repo,
+            item.number,
+            &comment_body,
+            item.existing_comment_id,
+            req.token,
+        ) {
+            Ok(comment) => comment,
+            Err(message) => {
+                return Err(fail(
+                    progress,
+                    format!("回复 issue 失败（#{}）：{message}", item.number),
+                ));
+            }
+        };
+        progress.items[index].comment = Some(comment.clone());
 
-    let mut closed = false;
-    if req.close_issue {
-        if let Err(message) =
-            github::close_issue_at(api_base, use_proxy, req.repo, req.number, req.token)
-        {
-            return Err(fail(progress, format!("关闭 issue 失败：{message}")));
+        let mut closed = false;
+        if req.close_issues {
+            if let Err(message) =
+                github::close_issue_at(api_base, use_proxy, req.repo, item.number, req.token)
+            {
+                return Err(fail(
+                    progress,
+                    format!("关闭 issue 失败（#{}）：{message}", item.number),
+                ));
+            }
+            progress.items[index].closed = true;
+            closed = true;
         }
-        progress.closed = true;
-        closed = true;
+
+        outcomes.push(PublishItemOutcome {
+            number: item.number,
+            commit_hash,
+            comment,
+            closed,
+        });
     }
 
-    Ok(PublishOutcome {
+    Ok(PublishBatchOutcome {
         base_branch,
-        commit_hash,
         tag,
-        comment,
-        closed,
+        items: outcomes,
     })
 }
 
