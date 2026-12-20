@@ -1,5 +1,6 @@
 //! GitHub REST client: issue fetching (read) and issue comment/close (write).
 
+mod images;
 #[cfg(test)]
 mod tests;
 mod write;
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub use images::{DownloadedImage, download_image};
 pub use write::{CommentInfo, close_issue};
 pub(crate) use write::{close_issue_at, upsert_issue_comment_at};
 

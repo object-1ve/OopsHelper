@@ -1,4 +1,4 @@
-use super::prompt::MAX_BODY_CHARS;
+use super::prompt::{MAX_BODY_CHARS, MAX_ISSUE_IMAGES};
 use super::rpc::{MAX_OUTPUT_BYTES, append_bounded, handle_frame, strip_ansi};
 use super::*;
 use crate::github::{Issue, Label, User};
@@ -23,6 +23,72 @@ fn sample_issue(body: Option<&str>) -> Issue {
         html_url: "https://github.com/o/r/issues/42".into(),
         pull_request: None,
     }
+}
+
+#[test]
+fn extracts_image_urls_from_html_and_markdown_bodies() {
+    let body = r#"**操作系统**
+Windows 10 22H2
+
+<img width="1200" height="800" alt="图片" src="https://github.com/user-attachments/assets/cdf49fdc-4a53-4e77-b4c9-d16c18ce3189" />
+
+![第二张](https://example.com/a.png "title")
+<IMG SRC='https://example.com/b.png?x=1&amp;y=2'>
+<img src="https://github.com/user-attachments/assets/cdf49fdc-4a53-4e77-b4c9-d16c18ce3189">
+<img src="/relative.png">
+![bad](not-a-url)
+"#;
+    let urls = extract_image_urls(body);
+    // HTML <img> tags are collected first, then Markdown images; duplicates dropped.
+    assert_eq!(
+        urls,
+        vec![
+            "https://github.com/user-attachments/assets/cdf49fdc-4a53-4e77-b4c9-d16c18ce3189"
+                .to_string(),
+            "https://example.com/b.png?x=1&y=2".to_string(),
+            "https://example.com/a.png".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn image_urls_are_capped() {
+    let body = (0..12)
+        .map(|index| format!("![img{index}](https://example.com/{index}.png)"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(extract_image_urls(&body).len(), MAX_ISSUE_IMAGES);
+}
+
+#[test]
+fn prompt_mentions_attached_images() {
+    let prompt = build_prompt(
+        "o/r",
+        &sample_issue(Some(
+            "see <img src=\"https://github.com/user-attachments/assets/abc\">",
+        )),
+    );
+    assert!(prompt.contains("1 张图片已作为附件"), "{prompt}");
+    let plain = build_prompt("o/r", &sample_issue(Some("no images")));
+    assert!(!plain.contains("作为附件"));
+}
+
+#[test]
+fn prompt_frame_attaches_images_as_base64_blocks() {
+    let image = crate::github::DownloadedImage {
+        mime: "image/png".into(),
+        base64: "aGVsbG8=".into(),
+        bytes: 5,
+    };
+    let frame: Value = serde_json::from_str(&prompt_frame("hi", &[image])).unwrap();
+    assert_eq!(frame["type"], "prompt");
+    assert_eq!(frame["message"], "hi");
+    assert_eq!(frame["images"][0]["type"], "image");
+    assert_eq!(frame["images"][0]["data"], "aGVsbG8=");
+    assert_eq!(frame["images"][0]["mimeType"], "image/png");
+
+    let plain: Value = serde_json::from_str(&prompt_frame("hi", &[])).unwrap();
+    assert!(plain.get("images").is_none());
 }
 
 #[test]

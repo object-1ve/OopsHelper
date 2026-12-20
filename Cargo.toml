@@ -17,6 +17,7 @@ serde_json = "1"
  chrono = "0.4"
  unicode-segmentation = "1"
 raw-window-handle = "0.6"
+base64 = "0.22"
 
 [profile.dev]
 debug = "line-tables-only"

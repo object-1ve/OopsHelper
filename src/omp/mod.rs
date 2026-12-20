@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use prompt::{build_prompt, build_resume_prompt};
+pub use prompt::{build_prompt, build_resume_prompt, extract_image_urls};
 use rpc::{append_bounded, append_text_bounded, handle_frame, strip_ansi};
 
 const PROMPT_REQUEST_ID: &str = "oopshelper-prompt-1";
@@ -348,8 +348,35 @@ fn spawn_stderr_reader(reader: impl Read + Send + 'static, shared: Arc<RunShared
     });
 }
 
+fn prompt_frame(prompt: &str, images: &[crate::github::DownloadedImage]) -> String {
+    let mut frame = serde_json::json!({
+        "id": PROMPT_REQUEST_ID,
+        "type": "prompt",
+        "message": prompt,
+    });
+    if !images.is_empty() {
+        let attachments: Vec<Value> = images
+            .iter()
+            .map(|image| {
+                serde_json::json!({
+                    "type": "image",
+                    "data": image.base64,
+                    "mimeType": image.mime,
+                })
+            })
+            .collect();
+        frame["images"] = Value::Array(attachments);
+    }
+    frame.to_string()
+}
+
 /// Spawn `omp --mode rpc --auto-approve --no-ui --cwd <repo_dir> --session-id <id>`
 /// and send the prompt as an RPC `prompt` command over stdin.
+///
+/// When `image_urls` is non-empty the prompt frame is sent from a background
+/// thread after downloading the images (with `token` for GitHub hosts) and
+/// attaching them as base64 `images` blocks; the omp process starts right away
+/// so the UI stays responsive and stop/pause still work during the download.
 pub fn spawn_run(
     program: &str,
     repo_dir: &Path,
@@ -358,6 +385,8 @@ pub fn spawn_run(
     log_path: Option<&Path>,
     append_log: bool,
     prior_output: Option<&str>,
+    image_urls: Vec<String>,
+    token: Option<String>,
 ) -> Result<RunControl, String> {
     let mut command = Command::new(program);
     command
@@ -389,15 +418,12 @@ pub fn spawn_run(
         let _ = child.kill();
         return Err("omp 未提供 stdin 管道".to_string());
     };
-    let prompt_frame = serde_json::json!({
-        "id": PROMPT_REQUEST_ID,
-        "type": "prompt",
-        "message": prompt,
-    })
-    .to_string();
-    if let Err(err) = writeln!(stdin_child, "{prompt_frame}").and_then(|_| stdin_child.flush()) {
-        let _ = child.kill();
-        return Err(format!("向 omp RPC 发送 prompt 失败：{err}"));
+    if image_urls.is_empty() {
+        let frame = prompt_frame(prompt, &[]);
+        if let Err(err) = writeln!(stdin_child, "{frame}").and_then(|_| stdin_child.flush()) {
+            let _ = child.kill();
+            return Err(format!("向 omp RPC 发送 prompt 失败：{err}"));
+        }
     }
 
     let log = log_path.and_then(|path| {
@@ -495,6 +521,70 @@ pub fn spawn_run(
             }
 
             thread::sleep(Duration::from_millis(80));
+        });
+    }
+
+    if !image_urls.is_empty() {
+        let shared = shared.clone();
+        let stdin = stdin.clone();
+        let cancelled = cancelled.clone();
+        let prompt = prompt.to_string();
+        thread::spawn(move || {
+            shared.emit_line(&format!(
+                "[图片] 正在获取 issue 正文中的 {} 张图片…",
+                image_urls.len()
+            ));
+            let mut attachments = Vec::new();
+            for url in &image_urls {
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                match crate::github::download_image(url, token.as_deref()) {
+                    Ok(image) => {
+                        shared.emit_line(&format!(
+                            "[图片] 已下载 {url}（{}，{} KB）",
+                            image.mime,
+                            image.bytes.div_ceil(1024)
+                        ));
+                        attachments.push(image);
+                    }
+                    Err(err) => {
+                        shared.emit_line(&format!("[图片] 下载失败 {url}：{err}"));
+                    }
+                }
+            }
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            let frame = prompt_frame(&prompt, &attachments);
+            let written = match stdin.lock() {
+                Ok(mut guard) => match guard.as_mut() {
+                    Some(handle) => writeln!(handle, "{frame}").and_then(|_| handle.flush()),
+                    None => return,
+                },
+                Err(_) => return,
+            };
+            match written {
+                Ok(()) => {
+                    if attachments.is_empty() {
+                        shared.emit_line("[图片] 没有可用图片，已仅发送文字 prompt");
+                    } else {
+                        shared.emit_line(&format!(
+                            "[图片] 已随 prompt 发送 {} 张图片给 omp",
+                            attachments.len()
+                        ));
+                    }
+                }
+                Err(err) => {
+                    shared.finalize(
+                        RunStatus::Failed,
+                        Some(&format!("向 omp RPC 发送 prompt 失败：{err}")),
+                    );
+                    if let Ok(mut guard) = stdin.lock() {
+                        guard.take();
+                    }
+                }
+            }
         });
     }
 

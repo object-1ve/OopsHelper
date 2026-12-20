@@ -46,6 +46,81 @@ fn spawn_mock(status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
 }
 
 #[test]
+fn sniffs_image_mime_and_github_hosts() {
+    use super::images::{is_github_host, sniff_mime};
+
+    assert_eq!(sniff_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+    assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+    assert_eq!(sniff_mime(b"GIF89a..."), Some("image/gif"));
+    assert_eq!(
+        sniff_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "),
+        Some("image/webp")
+    );
+    assert_eq!(sniff_mime(b"<html>"), None);
+
+    assert!(is_github_host(
+        "https://github.com/user-attachments/assets/x"
+    ));
+    assert!(is_github_host(
+        "https://private-user-images.githubusercontent.com/1/a.png"
+    ));
+    assert!(is_github_host("https://api.github.com/x"));
+    assert!(!is_github_host("https://example.com/a.png"));
+    assert!(!is_github_host("https://evilgithub.com/a.png"));
+    assert!(!is_github_host(
+        "https://github-production-user-asset-6210df.s3.amazonaws.com/x.png"
+    ));
+}
+
+#[test]
+fn download_image_follows_redirect_and_sniffs_png() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let png: &'static [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-body";
+    std::thread::spawn(move || {
+        for attempt in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let response = if attempt == 0 {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{addr}/real.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    png.len()
+                )
+            };
+            let _ = stream.write_all(response.as_bytes());
+            if attempt == 1 {
+                let _ = stream.write_all(png);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let image = download_image(&format!("http://{addr}/assets/1"), None).expect("download");
+    assert_eq!(image.mime, "image/png");
+    assert_eq!(image.bytes, png.len());
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(&image.base64)
+        .unwrap();
+    assert_eq!(decoded, png);
+}
+
+#[test]
 fn normalizes_repo_inputs() {
     assert_eq!(normalize_repo(" owner/repo "), Some("owner/repo".into()));
     assert_eq!(

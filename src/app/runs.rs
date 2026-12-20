@@ -212,6 +212,7 @@ impl OopsHelper {
             return;
         }
         let program = self.omp_program.clone();
+        let token = self.current_token();
         while let Some(key) = self.queue.pop_front() {
             let prepared = {
                 let Some(entry) = self.runs.get_mut(&key) else {
@@ -250,6 +251,11 @@ impl OopsHelper {
                 }
 
                 let prior_output = resume.then(|| entry.output.clone());
+                let image_urls = if resume {
+                    Vec::new()
+                } else {
+                    omp::extract_image_urls(issue.body.as_deref().unwrap_or(""))
+                };
                 match omp::spawn_run(
                     &program,
                     &repo_dir,
@@ -258,6 +264,8 @@ impl OopsHelper {
                     Some(&log_path),
                     resume,
                     prior_output.as_deref(),
+                    image_urls,
+                    token.clone(),
                 ) {
                     Ok(control) => {
                         entry.status = RunStatus::Running;
