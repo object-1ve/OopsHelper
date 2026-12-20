@@ -88,6 +88,7 @@ struct TestRepo {
     bare: PathBuf,
     work: PathBuf,
     fix_commit: String,
+    fix_commit_8: String,
 }
 
 impl Drop for TestRepo {
@@ -119,11 +120,19 @@ fn setup_repo(name: &str) -> TestRepo {
     git_ok(&work, &["add", "."]);
     git_ok(&work, &["commit", "-q", "-m", "[FIX] issue 7"]);
     let fix_commit = git_ok(&work, &["rev-parse", "HEAD"]);
+
+    // Second issue branch off the same base, touching another file.
+    git_ok(&work, &["checkout", "-q", "-b", "oopshelper/issue-8", "main"]);
+    std::fs::write(work.join("b.txt"), "fix 8\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-q", "-m", "[FIX] issue 8"]);
+    let fix_commit_8 = git_ok(&work, &["rev-parse", "HEAD"]);
     TestRepo {
         root,
         bare,
         work,
         fix_commit,
+        fix_commit_8,
     }
 }
 
@@ -181,21 +190,25 @@ fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
         ),
         (200, r#"{"state":"closed"}"#),
     ]);
-    let request = PublishRequest {
+    let request = PublishBatchRequest {
         repo: "o/r",
-        number: 7,
         repo_dir: &repo.work,
-        final_answer: "问题原因：x\n修改：a.txt",
+        items: vec![PublishItem {
+            number: 7,
+            final_answer: "问题原因：x\n修改：a.txt",
+            existing_comment_id: None,
+        }],
         token: "tok",
-        existing_comment_id: None,
-        close_issue: true,
+        close_issues: true,
     };
-    let outcome = publish_with_api(&api.base, false, &request).expect("publish");
+    let outcome = publish_batch_with_api(&api.base, false, &request).expect("publish");
     assert_eq!(outcome.base_branch, "main");
-    assert_eq!(outcome.commit_hash, repo.fix_commit);
+    let item = &outcome.items[0];
+    assert_eq!(item.number, 7);
+    assert_eq!(item.commit_hash, repo.fix_commit);
     assert_eq!(outcome.tag, "v0.2.35");
-    assert_eq!(outcome.comment.id, 77);
-    assert!(outcome.closed);
+    assert_eq!(item.comment.id, 77);
+    assert!(item.closed);
 
     assert_eq!(
         git_ok(&repo.bare, &["rev-parse", "refs/heads/main"]),
@@ -233,19 +246,21 @@ fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
         200,
         r#"{"id":77,"html_url":"https://github.com/o/r/issues/7#issuecomment-77"}"#,
     )]);
-    let retry = PublishRequest {
+    let retry = PublishBatchRequest {
         repo: "o/r",
-        number: 7,
         repo_dir: &repo.work,
-        final_answer: "问题原因：x\n修改：a.txt",
+        items: vec![PublishItem {
+            number: 7,
+            final_answer: "问题原因：x\n修改：a.txt",
+            existing_comment_id: Some(77),
+        }],
         token: "tok",
-        existing_comment_id: Some(77),
-        close_issue: false,
+        close_issues: false,
     };
-    let outcome = publish_with_api(&api.base, false, &retry).expect("retry publish");
+    let outcome = publish_batch_with_api(&api.base, false, &retry).expect("retry publish");
     assert_eq!(outcome.tag, "v0.2.35");
-    assert_eq!(outcome.commit_hash, repo.fix_commit);
-    assert!(!outcome.closed);
+    assert_eq!(outcome.items[0].commit_hash, repo.fix_commit);
+    assert!(!outcome.items[0].closed);
     let requests = api.requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
     assert!(
@@ -256,22 +271,174 @@ fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
 }
 
 #[test]
+fn batch_publish_creates_one_tag_and_comments_each_issue() {
+    let repo = setup_repo("batch");
+    // Per issue: create comment, then close issue.
+    let api = spawn_api(vec![
+        (
+            201,
+            r#"{"id":71,"html_url":"https://github.com/o/r/issues/7#issuecomment-71"}"#,
+        ),
+        (200, r#"{"state":"closed"}"#),
+        (
+            201,
+            r#"{"id":81,"html_url":"https://github.com/o/r/issues/8#issuecomment-81"}"#,
+        ),
+        (200, r#"{"state":"closed"}"#),
+    ]);
+    let request = PublishBatchRequest {
+        repo: "o/r",
+        repo_dir: &repo.work,
+        items: vec![
+            PublishItem {
+                number: 7,
+                final_answer: "修复 7",
+                existing_comment_id: None,
+            },
+            PublishItem {
+                number: 8,
+                final_answer: "修复 8",
+                existing_comment_id: None,
+            },
+        ],
+        token: "tok",
+        close_issues: true,
+    };
+    let outcome = publish_batch_with_api(&api.base, false, &request).expect("batch publish");
+    assert_eq!(outcome.base_branch, "main");
+    // Exactly one new tag for the whole batch.
+    assert_eq!(outcome.tag, "v0.2.35");
+    assert_eq!(outcome.items.len(), 2);
+    assert_eq!(outcome.items[0].number, 7);
+    assert_eq!(outcome.items[0].commit_hash, repo.fix_commit);
+    assert!(outcome.items[0].closed);
+    assert_eq!(outcome.items[1].number, 8);
+    assert_eq!(outcome.items[1].commit_hash, repo.fix_commit_8);
+    assert!(outcome.items[1].closed);
+
+    let final_head = git_ok(&repo.bare, &["rev-parse", "refs/heads/main"]);
+    // Issue 7 fast-forwarded, issue 8 was merged with a merge commit.
+    assert_ne!(final_head, repo.fix_commit_8);
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/tags/v0.2.35"]),
+        final_head
+    );
+    let tags = git_ok(&repo.bare, &["tag", "--list"]);
+    assert_eq!(tags.lines().count(), 2, "{tags}");
+    assert!(tags.contains("v0.2.34"), "{tags}");
+    assert!(!tags.contains("v0.2.36"), "{tags}");
+    // Both fixes are reachable from the remote base branch.
+    git_ok(
+        &repo.bare,
+        &["merge-base", "--is-ancestor", &repo.fix_commit, &final_head],
+    );
+    git_ok(
+        &repo.bare,
+        &["merge-base", "--is-ancestor", &repo.fix_commit_8, &final_head],
+    );
+    assert_eq!(git_ok(&repo.work, &["status", "--porcelain"]), "");
+
+    let requests = api.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 4, "{requests:?}");
+    assert!(
+        requests[0].starts_with("POST /repos/o/r/issues/7/comments "),
+        "{}",
+        requests[0]
+    );
+    assert!(requests[0].contains(&repo.fix_commit[..7]));
+    assert!(requests[0].contains("v0.2.35"));
+    assert!(requests[0].contains("修复 7"));
+    assert!(
+        requests[1].starts_with("PATCH /repos/o/r/issues/7 "),
+        "{}",
+        requests[1]
+    );
+    assert!(
+        requests[2].starts_with("POST /repos/o/r/issues/8/comments "),
+        "{}",
+        requests[2]
+    );
+    assert!(requests[2].contains(&repo.fix_commit_8[..7]));
+    assert!(requests[2].contains("v0.2.35"));
+    assert!(requests[2].contains("修复 8"));
+    assert!(
+        requests[3].starts_with("PATCH /repos/o/r/issues/8 "),
+        "{}",
+        requests[3]
+    );
+}
+
+#[test]
+fn batch_publish_reports_partial_progress_when_second_comment_fails() {
+    let repo = setup_repo("batch-partial");
+    let api = spawn_api(vec![
+        (
+            201,
+            r#"{"id":71,"html_url":"https://github.com/o/r/issues/7#issuecomment-71"}"#,
+        ),
+        (
+            403,
+            r#"{"message":"Resource not accessible by integration"}"#,
+        ),
+    ]);
+    let request = PublishBatchRequest {
+        repo: "o/r",
+        repo_dir: &repo.work,
+        items: vec![
+            PublishItem {
+                number: 7,
+                final_answer: "修复 7",
+                existing_comment_id: None,
+            },
+            PublishItem {
+                number: 8,
+                final_answer: "修复 8",
+                existing_comment_id: None,
+            },
+        ],
+        token: "tok",
+        close_issues: false,
+    };
+    let err = publish_batch_with_api(&api.base, false, &request).expect_err("second comment fails");
+    assert!(err.message.contains("回复 issue 失败"), "{}", err.message);
+    assert!(err.message.contains("#8"), "{}", err.message);
+    assert_eq!(err.progress.tag.as_deref(), Some("v0.2.35"));
+    assert_eq!(err.progress.items.len(), 2);
+    assert_eq!(err.progress.items[0].commit_hash.as_deref(), Some(repo.fix_commit.as_str()));
+    assert_eq!(err.progress.items[0].comment.as_ref().map(|c| c.id), Some(71));
+    assert_eq!(
+        err.progress.items[1].commit_hash.as_deref(),
+        Some(repo.fix_commit_8.as_str())
+    );
+    assert!(err.progress.items[1].comment.is_none());
+    // The tag was already pushed, so a retry reuses it instead of bumping.
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/tags/v0.2.35"]),
+        git_ok(&repo.bare, &["rev-parse", "refs/heads/main"])
+    );
+    assert_eq!(git_ok(&repo.bare, &["tag", "--list"]).lines().count(), 2);
+}
+
+#[test]
 fn publish_rejects_dirty_working_tree_without_touching_remote() {
     let repo = setup_repo("dirty");
     std::fs::write(repo.work.join("a.txt"), "uncommitted\n").unwrap();
     let api = spawn_api(vec![]);
-    let request = PublishRequest {
+    let request = PublishBatchRequest {
         repo: "o/r",
-        number: 7,
         repo_dir: &repo.work,
-        final_answer: "",
+        items: vec![PublishItem {
+            number: 7,
+            final_answer: "",
+            existing_comment_id: None,
+        }],
         token: "tok",
-        existing_comment_id: None,
-        close_issue: false,
+        close_issues: false,
     };
-    let err = publish_with_api(&api.base, false, &request).expect_err("dirty must fail");
+    let err = publish_batch_with_api(&api.base, false, &request).expect_err("dirty must fail");
     assert!(err.message.contains("未提交的修改"), "{}", err.message);
     assert!(err.progress.tag.is_none());
+    assert!(err.progress.items[0].commit_hash.is_none());
     assert_eq!(
         git_ok(&repo.bare, &["rev-parse", "refs/heads/main"]),
         git_ok(&repo.work, &["rev-parse", "refs/remotes/origin/main"])
@@ -287,23 +454,25 @@ fn publish_reports_partial_progress_when_comment_fails() {
         403,
         r#"{"message":"Resource not accessible by integration"}"#,
     )]);
-    let request = PublishRequest {
+    let request = PublishBatchRequest {
         repo: "o/r",
-        number: 7,
         repo_dir: &repo.work,
-        final_answer: "summary",
+        items: vec![PublishItem {
+            number: 7,
+            final_answer: "summary",
+            existing_comment_id: None,
+        }],
         token: "tok",
-        existing_comment_id: None,
-        close_issue: false,
+        close_issues: false,
     };
-    let err = publish_with_api(&api.base, false, &request).expect_err("comment must fail");
+    let err = publish_batch_with_api(&api.base, false, &request).expect_err("comment must fail");
     assert!(err.message.contains("回复 issue 失败"), "{}", err.message);
     assert_eq!(
-        err.progress.commit_hash.as_deref(),
+        err.progress.items[0].commit_hash.as_deref(),
         Some(repo.fix_commit.as_str())
     );
     assert_eq!(err.progress.tag.as_deref(), Some("v0.2.35"));
-    assert!(err.progress.comment.is_none());
+    assert!(err.progress.items[0].comment.is_none());
     // The tag was already pushed, so the remote has it for the retry.
     assert_eq!(
         git_ok(&repo.bare, &["rev-parse", "refs/tags/v0.2.35"]),

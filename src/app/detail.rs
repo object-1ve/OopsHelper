@@ -200,7 +200,11 @@ impl OopsHelper {
                 let confirm = self
                     .publish_confirm
                     .as_ref()
-                    .filter(|confirm| confirm.repo == key.0 && confirm.number == issue_number)
+                    .filter(|confirm| {
+                        !confirm.batch
+                            && confirm.repo == key.0
+                            && confirm.numbers.contains(&issue_number)
+                    })
                     .map(|confirm| confirm.action);
                 let published = entry.comment_url.is_some();
 

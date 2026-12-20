@@ -25,7 +25,7 @@ mod tests;
 mod titlebar;
 mod widgets;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -283,8 +283,11 @@ enum PublishAction {
 #[derive(Clone)]
 struct PublishConfirm {
     repo: String,
-    number: u64,
+    /// Issue numbers covered by this confirmation (one for inline confirms, many for batch).
+    numbers: Vec<u64>,
     action: PublishAction,
+    /// Batch confirms render as a modal overlay; single ones inline in the run card.
+    batch: bool,
 }
 
 pub struct OopsHelper {
@@ -307,6 +310,8 @@ pub struct OopsHelper {
     last_persist: Option<Instant>,
     dispatch_error: Option<String>,
     publish_confirm: Option<PublishConfirm>,
+    /// Issue numbers ticked in the sidebar for batch publish / close (current repo).
+    batch_selected: HashSet<u64>,
     runs: HashMap<(String, u64), RunEntry>,
     queue: VecDeque<(String, u64)>,
     active_run: Option<(String, u64)>,
@@ -407,6 +412,7 @@ impl OopsHelper {
             last_persist: None,
             dispatch_error: None,
             publish_confirm: None,
+            batch_selected: HashSet::new(),
             runs,
             queue: VecDeque::new(),
             active_run: None,
@@ -482,6 +488,7 @@ impl OopsHelper {
             let next_dir = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
             self.repo_dir_input
                 .update(cx, |input, cx| input.set_content(next_dir, cx));
+            self.batch_selected.clear();
         }
         if !self.repos.contains(&repo) {
             self.repos.push(repo.clone());

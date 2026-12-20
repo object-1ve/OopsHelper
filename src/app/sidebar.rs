@@ -352,6 +352,10 @@ impl OopsHelper {
                         .unwrap_or("unknown");
                     let run_entry = self.runs.get(&(self.repo.clone(), issue.number));
                     let run_status = run_entry.map(|entry| entry.status);
+                    let selectable = run_entry.is_some_and(Self::run_publishable)
+                        || issue.state == "open";
+                    let batch_checked = self.batch_selected.contains(&issue.number);
+                    let issue_number = issue.number;
                     let (run_label, run_color) = run_status
                         .map(run_status_style)
                         .unwrap_or(("", theme::TEXT_DIM));
@@ -391,6 +395,36 @@ impl OopsHelper {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(7.))
+                                .when(selectable, |element| {
+                                    element.child(
+                                        div()
+                                            .id(("batch-check", issue_number))
+                                            .flex_none()
+                                            .size(px(14.))
+                                            .rounded(px(3.))
+                                            .border_1()
+                                            .border_color(rgb(if batch_checked {
+                                                theme::ACCENT_FILL
+                                            } else {
+                                                theme::BORDER
+                                            }))
+                                            .when(batch_checked, |element| {
+                                                element.bg(rgb(theme::ACCENT_FILL))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::ON_ACCENT))
+                                            .cursor_pointer()
+                                            .child(if batch_checked { "✓" } else { "" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_batch_select(issue_number, cx);
+                                            })),
+                                    )
+                                })
                                 .child(state_dot(&issue.state))
                                 .child(
                                     div()
@@ -475,6 +509,137 @@ impl OopsHelper {
                     .child(count_text),
             );
 
+        let publishable_total = self.publishable_numbers_for_repo().len();
+        let selected_publishable = self.batch_publishable_numbers();
+        let selected_closable = self.batch_closable_numbers();
+        let selected_total = self.batch_selected.len();
+
+        let batch_bar = div()
+            .flex_none()
+            .px(px(14.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(publishable_total > 0 || selected_total > 0, |element| {
+                element
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!(
+                                        "已选 {selected_total} 项 · 待发布 {publishable_total}"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(publishable_total > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("select-all-publishable")
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme::ACCENT))
+                                                .cursor_pointer()
+                                                .child("全选待发布")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.select_all_publishable(cx)
+                                                })),
+                                        )
+                                    })
+                                    .when(selected_total > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("clear-batch-selection")
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .cursor_pointer()
+                                                .child("清空")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.clear_batch_selection(cx)
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(!selected_publishable.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .id("batch-publish-button")
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme::ACCENT_FILL))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::ON_ACCENT))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                                        .child(format!("批量发布 ({})", selected_publishable.len()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.begin_batch_publish(false, cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("batch-publish-close-button")
+                                        .px(px(9.))
+                                        .py(px(4.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(theme::ACCENT_FILL))
+                                        .bg(rgb(theme::CARD))
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::ACCENT))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(rgb(theme::HOVER)))
+                                        .child(format!(
+                                            "批量发布并关闭 ({})",
+                                            selected_publishable.len()
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.begin_batch_publish(true, cx)
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!selected_closable.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .id("batch-close-button")
+                                .px(px(9.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .bg(rgb(theme::CARD))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::CLOSED))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .child(format!("关闭所选 Issue ({})", selected_closable.len()))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.begin_batch_close(cx)
+                                })),
+                        )
+                    })
+            });
+
         let list = div()
             .id("issue-list")
             .flex_1()
@@ -543,6 +708,7 @@ impl OopsHelper {
                     .flex()
                     .flex_col()
                     .child(list_header)
+                    .child(batch_bar)
                     .child(list)
                     .when(self.has_more || self.loading_more, |element| {
                         element.child(load_more_footer)

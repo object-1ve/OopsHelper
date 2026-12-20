@@ -226,5 +226,11 @@ impl Render for OopsHelper {
             .when(self.settings_open, |element| {
                 element.child(self.render_settings(cx))
             })
+            .when(
+                self.publish_confirm
+                    .as_ref()
+                    .is_some_and(|confirm| confirm.batch),
+                |element| element.child(self.render_batch_confirm(cx)),
+            )
     }
 }
