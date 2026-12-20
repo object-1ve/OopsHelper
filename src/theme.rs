@@ -23,3 +23,4 @@ pub const INPUT_SELECTION: u32 = 0x2B66D233;
 pub const ERROR: u32 = 0xC2373A;
 pub const OPEN: u32 = 0x16805F;
 pub const CLOSED: u32 = 0xA43F98;
+pub const PAUSED: u32 = 0xB26B00;

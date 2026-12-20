@@ -1,10 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle, Stateful, Window,
-    WindowControlArea, div, point, prelude::*, px, rgb, rgba,
+    AnyWindowHandle, App, ClickEvent, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle,
+    Stateful, Window, WindowControlArea, div, point, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 
@@ -66,12 +66,34 @@ struct SavedConfig {
     state: Option<String>,
     local_repo_dir: Option<String>,
     auto_dispatch: Option<bool>,
+    auto_resume: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedRun {
+    repo: String,
+    number: u64,
+    issue: Issue,
+    repo_dir: String,
+    status: RunStatus,
+    session_id: Option<String>,
+    output: String,
+    exit_code: Option<i32>,
+    started_at: Option<String>,
+    finished_at: Option<String>,
+    log_path: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct PersistedRuns {
+    runs: Vec<PersistedRun>,
 }
 
 struct RunEntry {
     issue: Issue,
     repo_dir: PathBuf,
     status: RunStatus,
+    session_id: Option<String>,
     output: String,
     exit_code: Option<i32>,
     started_at: Option<String>,
@@ -86,6 +108,7 @@ impl RunEntry {
             issue,
             repo_dir,
             status: RunStatus::Queued,
+            session_id: Some(omp::new_session_id()),
             output: String::new(),
             exit_code: None,
             started_at: None,
@@ -101,6 +124,52 @@ fn config_path() -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .map(|dir| dir.join("OopsHelper").join("config.json"))
+}
+
+fn runs_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("OopsHelper").join("runs.json"))
+}
+
+fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
+    let Ok(file) = serde_json::from_str::<PersistedRuns>(text) else {
+        return Vec::new();
+    };
+    file.runs
+        .into_iter()
+        .map(|run| {
+            // A run that was active when the app died is resumable on restart.
+            let status = match run.status {
+                RunStatus::Queued | RunStatus::Running => RunStatus::Paused,
+                other => other,
+            };
+            let entry = RunEntry {
+                issue: run.issue,
+                repo_dir: PathBuf::from(run.repo_dir),
+                status,
+                session_id: run.session_id,
+                output: run.output,
+                exit_code: run.exit_code,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                log_path: run.log_path.map(PathBuf::from),
+                control: None,
+            };
+            (run.repo, run.number, entry)
+        })
+        .collect()
+}
+
+fn load_persisted_runs() -> Vec<(String, u64, RunEntry)> {
+    let Some(path) = runs_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_persisted_runs(&text)
 }
 
 fn load_config() -> SavedConfig {
@@ -192,6 +261,7 @@ fn run_status_style(status: RunStatus) -> (&'static str, u32) {
     match status {
         RunStatus::Queued => ("排队中", theme::TEXT_MUTED),
         RunStatus::Running => ("omp 修复中", theme::ACCENT),
+        RunStatus::Paused => ("已暂停 · 可继续", theme::PAUSED),
         RunStatus::Done => ("已修复", theme::OPEN),
         RunStatus::Failed => ("修复失败", theme::ERROR),
         RunStatus::Stopped => ("已停止", theme::TEXT_MUTED),
@@ -334,6 +404,11 @@ pub struct OopsHelper {
 
     omp_program: String,
     auto_dispatch: bool,
+    auto_resume: bool,
+    shutting_down: bool,
+    allow_close: bool,
+    window_handle: Option<AnyWindowHandle>,
+    last_persist: Option<Instant>,
     dispatch_error: Option<String>,
     runs: HashMap<(String, u64), RunEntry>,
     queue: VecDeque<(String, u64)>,
@@ -380,10 +455,16 @@ impl OopsHelper {
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
         let local_repo_dir = saved.local_repo_dir.unwrap_or_default();
         let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
+        let auto_resume = saved.auto_resume.unwrap_or(false);
         let repo_dir_input = cx.new(|cx| {
             TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
         });
         cx.observe(&filter_input, |_, _, cx| cx.notify()).detach();
+
+        let mut runs = HashMap::new();
+        for (repo, number, entry) in load_persisted_runs() {
+            runs.insert((repo, number), entry);
+        }
 
         let mut this = Self {
             repo_input,
@@ -393,8 +474,13 @@ impl OopsHelper {
             env_token,
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
+            auto_resume,
+            shutting_down: false,
+            allow_close: false,
+            window_handle: None,
+            last_persist: None,
             dispatch_error: None,
-            runs: HashMap::new(),
+            runs,
             queue: VecDeque::new(),
             active_run: None,
             state_filter,
@@ -411,8 +497,50 @@ impl OopsHelper {
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
         };
+        cx.on_app_quit(|this, cx| {
+            this.begin_shutdown(cx);
+            async {}
+        })
+        .detach();
         this.refresh(cx);
+        if this.auto_resume {
+            this.queue_paused_runs(cx);
+        }
         this
+    }
+
+    pub fn set_window_handle(&mut self, handle: AnyWindowHandle) {
+        self.window_handle = Some(handle);
+    }
+
+    /// Called from `on_window_should_close` / titlebar close. Returns true when
+    /// the window may close right away; otherwise starts pausing active omp
+    /// sessions and returns false until shutdown finishes.
+    pub fn request_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.allow_close {
+            return true;
+        }
+        if self.shutting_down {
+            return false;
+        }
+        let has_active = self
+            .runs
+            .values()
+            .any(|entry| entry.status.is_active())
+            || !self.queue.is_empty();
+        if !has_active {
+            self.allow_close = true;
+            self.persist_runs(true);
+            return true;
+        }
+        self.begin_shutdown(cx);
+        false
+    }
+
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_should_close(cx) {
+            window.remove_window();
+        }
     }
 
     fn selected_issue(&self) -> Option<&Issue> {
@@ -445,6 +573,7 @@ impl OopsHelper {
             state: Some(self.state_filter.query().to_string()),
             local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
             auto_dispatch: Some(self.auto_dispatch),
+            auto_resume: Some(self.auto_resume),
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -452,6 +581,83 @@ impl OopsHelper {
         if let Ok(text) = serde_json::to_string_pretty(&config) {
             let _ = std::fs::write(path, text);
         }
+    }
+
+    fn persist_runs(&mut self, force: bool) {
+        if !force {
+            if let Some(last) = self.last_persist {
+                if last.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+            }
+        }
+        self.last_persist = Some(Instant::now());
+        let Some(path) = runs_path() else {
+            return;
+        };
+        let mut runs: Vec<PersistedRun> = self
+            .runs
+            .iter()
+            .map(|((repo, number), entry)| PersistedRun {
+                repo: repo.clone(),
+                number: *number,
+                issue: entry.issue.clone(),
+                repo_dir: entry.repo_dir.to_string_lossy().into_owned(),
+                status: entry.status,
+                session_id: entry.session_id.clone(),
+                output: entry.output.clone(),
+                exit_code: entry.exit_code,
+                started_at: entry.started_at.clone(),
+                finished_at: entry.finished_at.clone(),
+                log_path: entry
+                    .log_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            })
+            .collect();
+        runs.sort_by(|a, b| (&a.repo, a.number).cmp(&(&b.repo, b.number)));
+        let file = PersistedRuns { runs };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&file) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+    }
+
+    fn merge_persisted_issues(&mut self) {
+        let repo = self.repo.clone();
+        let persisted: Vec<Issue> = self
+            .runs
+            .iter()
+            .filter(|((run_repo, _), entry)| {
+                run_repo == &repo && matches!(entry.status, RunStatus::Paused | RunStatus::Queued | RunStatus::Running)
+            })
+            .map(|(_, entry)| entry.issue.clone())
+            .collect();
+        for issue in persisted {
+            if !self.issues.iter().any(|existing| existing.number == issue.number) {
+                self.issues.push(issue);
+            }
+        }
+        let repo = self.repo.clone();
+        self.issues.sort_by_key(|issue| {
+            match self
+                .runs
+                .get(&(repo.clone(), issue.number))
+                .map(|entry| entry.status)
+            {
+                Some(RunStatus::Paused) => 0,
+                Some(RunStatus::Queued | RunStatus::Running) => 1,
+                _ => 2,
+            }
+        });
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -504,6 +710,7 @@ impl OopsHelper {
                         this.page = 1;
                         this.issues = data.issues;
                         this.error = None;
+                        this.merge_persisted_issues();
                         if !this
                             .issues
                             .iter()
@@ -517,6 +724,10 @@ impl OopsHelper {
                     }
                     Err(err) => {
                         this.error = Some(err);
+                        this.merge_persisted_issues();
+                        if this.selected_id.is_none() {
+                            this.selected_id = this.issues.first().map(|issue| issue.id);
+                        }
                     }
                 }
                 cx.notify();
@@ -604,9 +815,86 @@ impl OopsHelper {
         cx.notify();
     }
 
+    fn toggle_auto_resume(&mut self, cx: &mut Context<Self>) {
+        self.auto_resume = !self.auto_resume;
+        if self.auto_resume {
+            self.queue_paused_runs(cx);
+        }
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    /// Queue every paused run for automatic continuation (config: auto_resume).
+    fn queue_paused_runs(&mut self, cx: &mut Context<Self>) {
+        if self.shutting_down {
+            return;
+        }
+        let mut keys: Vec<(String, u64)> = self
+            .runs
+            .iter()
+            .filter(|(_, entry)| entry.status == RunStatus::Paused)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        let mut added = 0usize;
+        for key in keys {
+            let Some(entry) = self.runs.get_mut(&key) else {
+                continue;
+            };
+            if entry.status != RunStatus::Paused {
+                continue;
+            }
+            if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
+                continue;
+            }
+            entry.status = RunStatus::Queued;
+            entry.finished_at = None;
+            entry.exit_code = None;
+            if !entry.output.is_empty() {
+                entry.output.push('\n');
+            }
+            entry.output.push_str("[继续] 自动继续已暂停的 omp 会话");
+            self.queue.push_back(key);
+            added += 1;
+        }
+        if added > 0 {
+            self.dispatch_error = None;
+            self.persist_runs(true);
+            self.pump_queue(cx);
+        }
+    }
+
+    fn resume_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(entry) = self.runs.get_mut(&key) else {
+            return;
+        };
+        if entry.status != RunStatus::Paused {
+            return;
+        }
+        if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
+            let message = format!("本地仓库路径无效：{}", entry.repo_dir.display());
+            self.dispatch_error = Some(message);
+            cx.notify();
+            return;
+        }
+        entry.status = RunStatus::Queued;
+        entry.finished_at = None;
+        entry.exit_code = None;
+        if !entry.output.is_empty() {
+            entry.output.push('\n');
+        }
+        entry.output.push_str("[继续] 手动继续 omp 会话");
+        self.queue.push_back(key);
+        self.dispatch_error = None;
+        self.persist_runs(true);
+        self.pump_queue(cx);
+        cx.notify();
+    }
+
     /// Enqueue every currently loaded open issue that has no run yet (auto-dispatch mode).
     fn auto_dispatch_pending(&mut self, cx: &mut Context<Self>) {
-        if !self.auto_dispatch {
+        if !self.auto_dispatch || self.shutting_down {
             return;
         }
         let repo_dir = match self.current_repo_dir(cx) {
@@ -636,6 +924,7 @@ impl OopsHelper {
         }
         if added > 0 {
             self.dispatch_error = None;
+            self.persist_runs(true);
             self.pump_queue(cx);
         }
     }
@@ -650,12 +939,13 @@ impl OopsHelper {
             return;
         };
         let key = (self.repo.clone(), number);
-        if self
-            .runs
-            .get(&key)
-            .is_some_and(|entry| entry.status.is_active())
-        {
-            return;
+        match self.runs.get(&key).map(|entry| entry.status) {
+            Some(RunStatus::Paused) => {
+                self.resume_issue(number, cx);
+                return;
+            }
+            Some(status) if status.is_active() => return,
+            _ => {}
         }
         let repo_dir = match self.current_repo_dir(cx) {
             Ok(dir) => dir,
@@ -669,12 +959,13 @@ impl OopsHelper {
         self.runs.insert(key.clone(), RunEntry::queued(issue, repo_dir));
         self.queue.push_back(key);
         self.save_config(cx);
+        self.persist_runs(true);
         self.pump_queue(cx);
         cx.notify();
     }
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
-        if self.active_run.is_some() {
+        if self.active_run.is_some() || self.shutting_down {
             return;
         }
         let program = self.omp_program.clone();
@@ -689,8 +980,17 @@ impl OopsHelper {
                 let (repo, number) = (key.0.clone(), key.1);
                 let issue = entry.issue.clone();
                 let repo_dir = entry.repo_dir.clone();
+                let resume = entry.started_at.is_some();
+                let session_id = entry
+                    .session_id
+                    .get_or_insert_with(omp::new_session_id)
+                    .clone();
                 let (prompt_path, log_path) = artifact_paths(&repo, number);
-                let prompt = omp::build_prompt(&repo, &issue);
+                let prompt = if resume {
+                    omp::build_resume_prompt(&repo, &issue)
+                } else {
+                    omp::build_prompt(&repo, &issue)
+                };
 
                 if let Some(parent) = prompt_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
@@ -698,17 +998,29 @@ impl OopsHelper {
                 if let Some(parent) = log_path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                if let Err(err) = std::fs::write(&prompt_path, prompt) {
+                if let Err(err) = std::fs::write(&prompt_path, &prompt) {
                     entry.status = RunStatus::Failed;
                     entry.output = format!("写入提示词文件失败：{err}");
                     entry.finished_at = Some(omp::hms_now());
                     continue;
                 }
 
-                match omp::spawn_run(&program, &repo_dir, &prompt_path, Some(&log_path)) {
+                let prior_output = resume.then(|| entry.output.clone());
+                match omp::spawn_run(
+                    &program,
+                    &repo_dir,
+                    &session_id,
+                    &prompt,
+                    Some(&log_path),
+                    resume,
+                    prior_output.as_deref(),
+                ) {
                     Ok(control) => {
                         entry.status = RunStatus::Running;
-                        entry.started_at = Some(omp::hms_now());
+                        if !resume {
+                            entry.started_at = Some(omp::hms_now());
+                        }
+                        entry.exit_code = None;
                         entry.log_path = Some(log_path);
                         entry.control = Some(control.clone());
                         Some(control)
@@ -717,6 +1029,7 @@ impl OopsHelper {
                         entry.status = RunStatus::Failed;
                         entry.output = err;
                         entry.finished_at = Some(omp::hms_now());
+                        entry.control = None;
                         None
                     }
                 }
@@ -725,10 +1038,12 @@ impl OopsHelper {
             if let Some(control) = prepared {
                 self.active_run = Some(key.clone());
                 self.spawn_poll_task(key, control, cx);
+                self.persist_runs(true);
                 cx.notify();
                 return;
             }
         }
+        self.persist_runs(false);
     }
 
     fn spawn_poll_task(
@@ -745,17 +1060,46 @@ impl OopsHelper {
                 let snapshot = control.snapshot();
                 let finished = !snapshot.status.is_active();
                 let updated = this.update(cx, |this, cx| {
+                    let shutting_down = this.shutting_down;
+                    let mut changed = false;
                     if let Some(entry) = this.runs.get_mut(&key) {
-                        entry.status = snapshot.status;
-                        entry.output = snapshot.output;
-                        entry.exit_code = snapshot.exit_code;
-                        if let Some(finished_at) = snapshot.finished_at {
-                            entry.finished_at = Some(finished_at);
+                        let previous_status = entry.status;
+                        let mut next_status = snapshot.status;
+                        if shutting_down
+                            && snapshot.status == RunStatus::Stopped
+                            && previous_status == RunStatus::Running
+                        {
+                            next_status = RunStatus::Paused;
+                        }
+                        if entry.status != next_status {
+                            entry.status = next_status;
+                            changed = true;
+                        }
+                        if entry.output != snapshot.output {
+                            entry.output = snapshot.output.clone();
+                            changed = true;
+                        }
+                        if entry.exit_code != snapshot.exit_code {
+                            entry.exit_code = snapshot.exit_code;
+                            changed = true;
+                        }
+                        if let Some(finished_at) = snapshot.finished_at.clone() {
+                            if entry.finished_at.as_deref() != Some(finished_at.as_str()) {
+                                entry.finished_at = Some(finished_at);
+                                changed = true;
+                            }
                         }
                     }
                     if finished {
                         this.active_run = None;
-                        this.pump_queue(cx);
+                        if shutting_down {
+                            this.persist_runs(true);
+                        } else {
+                            this.persist_runs(true);
+                            this.pump_queue(cx);
+                        }
+                    } else if changed {
+                        this.persist_runs(false);
                     }
                     cx.notify();
                 });
@@ -769,28 +1113,119 @@ impl OopsHelper {
 
     fn stop_run(&mut self, number: u64, cx: &mut Context<Self>) {
         let key = (self.repo.clone(), number);
-        let Some(entry) = self.runs.get_mut(&key) else {
+        let Some(status) = self.runs.get(&key).map(|entry| entry.status) else {
             return;
         };
-        match entry.status {
+        match status {
             RunStatus::Queued => {
-                entry.status = RunStatus::Stopped;
-                entry.finished_at = Some(omp::hms_now());
+                if let Some(entry) = self.runs.get_mut(&key) {
+                    entry.status = RunStatus::Stopped;
+                    entry.finished_at = Some(omp::hms_now());
+                }
                 self.queue.retain(|queued| queued != &key);
+                self.persist_runs(true);
                 cx.notify();
             }
             RunStatus::Running => {
-                if let Some(control) = entry.control.clone() {
+                if let Some(control) = self.runs.get(&key).and_then(|entry| entry.control.clone()) {
                     control.cancel();
                 }
-                if !entry.output.is_empty() {
-                    entry.output.push('\n');
-                }
-                entry.output.push_str("[已请求停止 omp]");
+                self.persist_runs(true);
                 cx.notify();
             }
             _ => {}
         }
+    }
+
+    /// Pause every active omp RPC session (abort + keep session on disk) before
+    /// the window closes. Queued runs become paused immediately; running runs
+    /// turn paused once omp acknowledges the abort and exits.
+    fn begin_shutdown(&mut self, cx: &mut Context<Self>) {
+        if self.allow_close {
+            return;
+        }
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+
+        let queued_keys: Vec<(String, u64)> = self.queue.drain(..).collect();
+        for key in queued_keys {
+            if let Some(entry) = self.runs.get_mut(&key) {
+                if entry.status == RunStatus::Queued {
+                    entry.status = RunStatus::Paused;
+                    entry.finished_at = Some(omp::hms_now());
+                }
+            }
+        }
+
+        let mut any_active = false;
+        for entry in self.runs.values_mut() {
+            match entry.status {
+                RunStatus::Running => {
+                    any_active = true;
+                    if let Some(control) = entry.control.clone() {
+                        control.pause();
+                    }
+                }
+                RunStatus::Queued => {
+                    entry.status = RunStatus::Paused;
+                    entry.finished_at = Some(omp::hms_now());
+                    any_active = true;
+                }
+                _ => {}
+            }
+        }
+        self.persist_runs(true);
+        cx.notify();
+
+        if !any_active {
+            self.allow_close = true;
+            self.persist_runs(true);
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let result = this.update(cx, |this, _| {
+                    let active = this.runs.values().any(|entry| entry.status.is_active());
+                    if !active || started.elapsed() >= Duration::from_millis(3200) {
+                        for entry in this.runs.values_mut() {
+                            if entry.status.is_active() {
+                                if let Some(control) = entry.control.clone() {
+                                    control.cancel();
+                                }
+                                entry.status = RunStatus::Paused;
+                                if entry.finished_at.is_none() {
+                                    entry.finished_at = Some(omp::hms_now());
+                                }
+                            }
+                        }
+                        this.active_run = None;
+                        this.queue.clear();
+                        this.allow_close = true;
+                        this.persist_runs(true);
+                        return Some(this.window_handle);
+                    }
+                    None
+                });
+                match result {
+                    Ok(Some(handle)) => {
+                        if let Some(handle) = handle {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
     }
 
     fn visible_issues<'a>(&'a self, cx: &mut Context<Self>) -> Vec<&'a Issue> {
@@ -881,7 +1316,7 @@ impl OopsHelper {
                         "✕",
                         WindowControlArea::Close,
                         true,
-                        cx.listener(|_, _, window, _| window.remove_window()),
+                        cx.listener(|this, _, window, cx| this.request_close(window, cx)),
                     )),
             )
     }
@@ -1072,6 +1507,48 @@ impl OopsHelper {
                     .child("自动派发 open issue 到 omp"),
             );
 
+        let resume_box = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if self.auto_resume {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .bg(if self.auto_resume {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::POPUP)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::ON_ACCENT))
+            .child(if self.auto_resume { "✓" } else { "" });
+
+        let resume_row = div()
+            .id("auto-resume-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_resume(cx)))
+            .child(resume_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child("重启后自动继续已暂停任务"),
+            );
+
         let controls = div()
             .flex_none()
             .px(px(14.))
@@ -1093,6 +1570,7 @@ impl OopsHelper {
             .child(field_label("本地仓库路径（OMP 工作目录）"))
             .child(self.repo_dir_input.clone())
             .child(auto_row)
+            .child(resume_row)
             .child(
                 div()
                     .px(px(2.))
@@ -1341,6 +1819,7 @@ impl OopsHelper {
             let dispatch_label = match run_status {
                 Some(RunStatus::Queued) => "排队中…",
                 Some(RunStatus::Running) => "omp 修复中…",
+                Some(RunStatus::Paused) => "继续修复",
                 Some(_) => "重新派发",
                 None => "交给 omp 修复",
             };
@@ -1585,12 +2064,47 @@ impl OopsHelper {
                     .child(parts.join(" · ")),
             );
 
+            if entry.status == RunStatus::Paused {
+                let issue_number = issue.number;
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::PAUSED))
+                                .child("omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。"),
+                        )
+                        .child(
+                            div()
+                                .id(("resume-run-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::ACCENT_FILL))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ON_ACCENT))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                                .child("继续修复")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_issue(issue_number, cx)
+                                })),
+                        ),
+                );
+            }
+
             let lines = tail_lines(&entry.output, 12);
             if lines.is_empty() {
-                let placeholder = if entry.status == RunStatus::Queued {
-                    "等待队列执行…"
-                } else {
-                    "等待 omp 输出…"
+                let placeholder = match entry.status {
+                    RunStatus::Queued => "等待队列执行…",
+                    RunStatus::Paused => "omp 会话已暂停，点击「继续修复」恢复同一会话。",
+                    _ => "等待 omp RPC 输出…",
                 };
                 card = card.child(
                     div()
@@ -1900,7 +2414,7 @@ impl OopsHelper {
             let mut parts = Vec::new();
             if let Some((repo, number)) = &self.active_run {
                 if repo == &self.repo {
-                    parts.push(format!("omp 修复中 #{number}"));
+                    parts.push(format!("omp RPC 修复中 #{number}"));
                 }
             }
             if self.auto_dispatch {
@@ -2074,6 +2588,56 @@ mod tests {
             initial_repo(Some("https://github.com/foo/bar/".into())),
             "foo/bar"
         );
+    }
+
+    #[test]
+    fn persisted_active_runs_become_paused_on_restart() {
+        let issue = sample_issue();
+        let text = serde_json::json!({
+            "runs": [
+                {
+                    "repo": "o/r",
+                    "number": 42,
+                    "issue": issue,
+                    "repo_dir": "D:/repo",
+                    "status": "running",
+                    "session_id": "11111111-1111-4111-8111-111111111111",
+                    "output": "partial progress",
+                    "exit_code": null,
+                    "started_at": "10:00:00",
+                    "finished_at": null,
+                    "log_path": "D:/logs/r.log"
+                },
+                {
+                    "repo": "o/r",
+                    "number": 43,
+                    "issue": issue,
+                    "repo_dir": "D:/repo",
+                    "status": "done",
+                    "session_id": null,
+                    "output": "finished",
+                    "exit_code": 0,
+                    "started_at": "10:00:00",
+                    "finished_at": "10:05:00",
+                    "log_path": null
+                }
+            ]
+        })
+        .to_string();
+        let loaded = parse_persisted_runs(&text);
+        assert_eq!(loaded.len(), 2);
+        let (repo, number, running) = &loaded[0];
+        assert_eq!(repo, "o/r");
+        assert_eq!(*number, 42);
+        assert_eq!(running.status, RunStatus::Paused);
+        assert_eq!(
+            running.session_id.as_deref(),
+            Some("11111111-1111-4111-8111-111111111111")
+        );
+        assert_eq!(running.output, "partial progress");
+        assert_eq!(running.log_path.as_deref(), Some(std::path::Path::new("D:/logs/r.log")));
+        assert_eq!(loaded[1].2.status, RunStatus::Done);
+        assert!(parse_persisted_runs("not json").is_empty());
     }
 
     #[test]

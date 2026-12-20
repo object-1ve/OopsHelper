@@ -25,7 +25,19 @@ fn main() {
                 window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()
             },
-            |_window, cx| cx.new(app::OopsHelper::new),
+            |window, cx| {
+                let handle = window.window_handle();
+                let view = cx.new(move |cx| {
+                    let mut this = app::OopsHelper::new(cx);
+                    this.set_window_handle(handle);
+                    this
+                });
+                let entity = view.clone();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    entity.update(cx, |this, cx| this.request_should_close(cx))
+                });
+                view
+            },
         )
         .detach_and_log_err(cx);
 
