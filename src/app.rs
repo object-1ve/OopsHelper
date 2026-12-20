@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    Context, Div, Entity, FontWeight, ScrollHandle, Window, div, point, prelude::*, px, rgb, rgba,
+    App, ClickEvent, Context, Div, Entity, FontWeight, MouseButton, ScrollHandle, Stateful, Window,
+    WindowControlArea, div, point, prelude::*, px, rgb, rgba,
 };
 use serde::{Deserialize, Serialize};
 
@@ -173,6 +174,39 @@ fn state_badge(state: &str) -> Div {
         .text_color(rgb(color))
         .child(state_dot(state))
         .child(label)
+}
+
+fn window_button(
+    id: &'static str,
+    glyph: &'static str,
+    area: WindowControlArea,
+    danger: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .occlude()
+        .window_control_area(area)
+        .w(px(42.))
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .cursor_pointer()
+        .hover(move |style| {
+            if danger {
+                style.bg(rgb(theme::ERROR)).text_color(rgb(theme::ON_ACCENT))
+            } else {
+                style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT))
+            }
+        })
+        .active(|style| style.opacity(0.72))
+        .on_click(on_click)
+        .child(glyph)
 }
 
 pub struct OopsHelper {
@@ -425,6 +459,91 @@ impl OopsHelper {
             .collect()
     }
 
+    fn render_titlebar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .h(px(38.))
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .bg(rgb(theme::FRAME))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .window_control_area(WindowControlArea::Drag)
+            .when(!cfg!(target_os = "windows"), |element| {
+                element.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|_, _, window, _| window.start_window_move()),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(12.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(18.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme::ACCENT_FILL))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(theme::ON_ACCENT))),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT))
+                            .child("OopsHelper"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("GitHub Issues"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.))
+                    .pr(px(6.))
+                    .child(window_button(
+                        "titlebar-min",
+                        "—",
+                        WindowControlArea::Min,
+                        false,
+                        cx.listener(|_, _, window, _| window.minimize_window()),
+                    ))
+                    .child(window_button(
+                        "titlebar-max",
+                        "□",
+                        WindowControlArea::Max,
+                        false,
+                        cx.listener(|_, _, window, _| window.zoom_window()),
+                    ))
+                    .child(window_button(
+                        "titlebar-close",
+                        "✕",
+                        WindowControlArea::Close,
+                        true,
+                        cx.listener(|_, _, window, _| window.remove_window()),
+                    )),
+            )
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let visible = self.visible_issues(cx);
         let count_text = if self.loading && self.issues.is_empty() {
@@ -445,41 +564,33 @@ impl OopsHelper {
             .border_color(rgb(theme::BORDER_SOFT))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.))
                     .flex()
-                    .items_center()
-                    .gap(px(9.))
+                    .flex_col()
                     .child(
                         div()
-                            .size(px(22.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme::ACCENT_FILL))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(8.)).rounded(px(2.)).bg(rgb(theme::ON_ACCENT))),
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_BRIGHT))
+                            .child(if self.repo.is_empty() {
+                                "OopsHelper".to_string()
+                            } else {
+                                self.repo.clone()
+                            }),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_BRIGHT))
-                                    .child("OopsHelper"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::TEXT_DIM))
-                                    .child("GitHub Issues"),
-                            ),
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("GitHub Issues"),
                     ),
             )
             .child(
                 div()
                     .id("refresh-button")
+                    .flex_none()
                     .size(px(26.))
                     .flex()
                     .items_center()
@@ -1205,12 +1316,21 @@ impl Render for OopsHelper {
         div()
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(rgb(theme::FRAME))
             .text_color(rgb(theme::TEXT))
             .text_size(px(13.))
-            .child(self.render_sidebar(cx))
-            .child(self.render_main(cx))
+            .child(self.render_titlebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(self.render_sidebar(cx))
+                    .child(self.render_main(cx)),
+            )
     }
 }
 

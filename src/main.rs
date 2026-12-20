@@ -18,8 +18,10 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
                     title: Some("OopsHelper".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
+                window_min_size: Some(size(px(900.), px(560.))),
                 ..Default::default()
             },
             |_window, cx| cx.new(app::OopsHelper::new),
