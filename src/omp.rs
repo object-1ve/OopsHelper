@@ -47,6 +47,8 @@ impl RunStatus {
 pub struct RunSnapshot {
     pub status: RunStatus,
     pub output: String,
+    /// Text of the most recent assistant message (the final summary when the run completes).
+    pub final_answer: String,
     pub exit_code: Option<i32>,
     pub finished_at: Option<String>,
 }
@@ -72,6 +74,7 @@ impl RunShared {
                 snapshot: RunSnapshot {
                     status,
                     output,
+                    final_answer: String::new(),
                     exit_code: None,
                     finished_at: None,
                 },
@@ -108,6 +111,13 @@ impl RunShared {
         append_text_bounded(&mut inner.snapshot.output, &cleaned);
         if let Some(file) = inner.log.as_mut() {
             let _ = write!(file, "{cleaned}");
+        }
+    }
+
+    fn set_final_answer(&self, text: &str) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            self.lock().snapshot.final_answer = trimmed.to_string();
         }
     }
 
@@ -335,8 +345,9 @@ pub fn build_prompt(repo: &str, issue: &Issue) -> String {
 1. 先运行 `git status` 确认工作区和当前分支状态；基于当前 HEAD 创建并切换到分支 `oopshelper/issue-{number}`（若该分支已存在则直接切换）。\n\
 2. 阅读并理解 issue 描述，定位相关代码，做出最小且正确的修复。\n\
 3. 运行仓库中相关的测试或检查命令验证修改。\n\
-4. 不要执行 `git push`，不要向远端推送分支或创建 PR。\n\
-5. 完成后用简洁中文总结：问题原因、修改的文件、验证结果。\n\n\
+4. 完成后确保所有修改已在分支 `oopshelper/issue-{number}` 上提交（`git add` + `git commit`）。\n\
+5. 不要执行 `git push`，不要向远端推送分支或创建 PR。\n\
+6. 完成后用简洁中文总结：问题原因、修改的文件、验证结果。\n\n\
 ## Issue 正文\n{body}\n",
         repo = repo,
         number = issue.number,
@@ -354,8 +365,9 @@ pub fn build_resume_prompt(repo: &str, issue: &Issue) -> String {
 此前的 omp 会话被暂停（OopsHelper 关闭），请不要从头重做：\n\
 1. 先检查 `git status`、当前分支 `oopshelper/issue-{number}` 和已有修改，判断哪些步骤已经完成。\n\
 2. 继续完成剩余的修复；如果已经修好，则补跑相关测试或检查确认。\n\
-3. 仍然不要执行 `git push`，不要创建 PR。\n\
-4. 完成后用简洁中文总结：问题原因、修改的文件、验证结果，以及仍未完成的事项（如果有）。\n",
+3. 完成后确保所有修改已在分支 `oopshelper/issue-{number}` 上提交。\n\
+4. 仍然不要执行 `git push`，不要创建 PR。\n\
+5. 完成后用简洁中文总结：问题原因、修改的文件、验证结果，以及仍未完成的事项（如果有）。\n",
         repo = repo,
         number = issue.number,
         title = issue.title,
@@ -475,6 +487,19 @@ fn extract_error(value: &Value) -> String {
     "未知错误".to_string()
 }
 
+fn extract_assistant_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn handle_frame(
     shared: &RunShared,
     stdin: &Arc<Mutex<Option<ChildStdin>>>,
@@ -507,6 +532,16 @@ fn handle_frame(
                 if event.get("type").and_then(Value::as_str) == Some("text_delta") {
                     if let Some(delta) = event.get("delta").and_then(Value::as_str) {
                         shared.emit_text(delta);
+                    }
+                }
+            }
+        }
+        "message_end" => {
+            if let Some(message) = frame.get("message") {
+                if message.get("role").and_then(Value::as_str) == Some("assistant") {
+                    let text = extract_assistant_text(message);
+                    if !text.trim().is_empty() {
+                        shared.set_final_answer(&text);
                     }
                 }
             }
@@ -988,6 +1023,65 @@ mod tests {
         let snapshot = shared.snapshot();
         assert_eq!(snapshot.status, RunStatus::Failed);
         assert!(snapshot.output.contains("provider down"));
+    }
+
+    #[test]
+    fn rpc_message_end_captures_final_assistant_answer() {
+        let shared = RunShared::new(RunStatus::Running, None, None);
+        let stdin = Arc::new(Mutex::new(None));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // A tool-only assistant message must not overwrite anything.
+        handle_frame(
+            &shared,
+            &stdin,
+            &cancelled,
+            &frame(serde_json::json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "toolCall", "id": "call_1"}]
+                }
+            })),
+        );
+        assert!(shared.snapshot().final_answer.is_empty());
+
+        handle_frame(
+            &shared,
+            &stdin,
+            &cancelled,
+            &frame(serde_json::json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": "hmm"},
+                        {"type": "text", "text": "问题原因：A\n修改文件：B"}
+                    ]
+                }
+            })),
+        );
+        assert_eq!(
+            shared.snapshot().final_answer,
+            "问题原因：A\n修改文件：B"
+        );
+
+        // User messages are ignored.
+        handle_frame(
+            &shared,
+            &stdin,
+            &cancelled,
+            &frame(serde_json::json!({
+                "type": "message_end",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "user text"}]
+                }
+            })),
+        );
+        assert_eq!(
+            shared.snapshot().final_answer,
+            "问题原因：A\n修改文件：B"
+        );
     }
 
     #[test]

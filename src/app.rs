@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::github::{self, FetchResult, Issue};
 use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
+use crate::publish::{self, PublishProgress, PublishRequest};
 use crate::theme;
 
 const PAGE_SIZE: u32 = 50;
@@ -78,10 +79,28 @@ struct PersistedRun {
     status: RunStatus,
     session_id: Option<String>,
     output: String,
+    #[serde(default)]
+    final_answer: String,
     exit_code: Option<i32>,
     started_at: Option<String>,
     finished_at: Option<String>,
     log_path: Option<String>,
+    #[serde(default)]
+    publish_base: Option<String>,
+    #[serde(default)]
+    publish_commit: Option<String>,
+    #[serde(default)]
+    publish_tag: Option<String>,
+    #[serde(default)]
+    comment_id: Option<u64>,
+    #[serde(default)]
+    comment_url: Option<String>,
+    #[serde(default)]
+    commented_at: Option<String>,
+    #[serde(default)]
+    closed_at: Option<String>,
+    #[serde(default)]
+    publish_error: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -95,11 +114,21 @@ struct RunEntry {
     status: RunStatus,
     session_id: Option<String>,
     output: String,
+    final_answer: String,
     exit_code: Option<i32>,
     started_at: Option<String>,
     finished_at: Option<String>,
     log_path: Option<PathBuf>,
     control: Option<RunControl>,
+    publish_base: Option<String>,
+    publish_commit: Option<String>,
+    publish_tag: Option<String>,
+    comment_id: Option<u64>,
+    comment_url: Option<String>,
+    commented_at: Option<String>,
+    closed_at: Option<String>,
+    publish_error: Option<String>,
+    publishing: bool,
 }
 
 impl RunEntry {
@@ -110,13 +139,36 @@ impl RunEntry {
             status: RunStatus::Queued,
             session_id: Some(omp::new_session_id()),
             output: String::new(),
+            final_answer: String::new(),
             exit_code: None,
             started_at: None,
             finished_at: None,
             log_path: None,
             control: None,
+            publish_base: None,
+            publish_commit: None,
+            publish_tag: None,
+            comment_id: None,
+            comment_url: None,
+            commented_at: None,
+            closed_at: None,
+            publish_error: None,
+            publishing: false,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishAction {
+    Publish { close: bool },
+    CloseOnly,
+}
+
+#[derive(Clone)]
+struct PublishConfirm {
+    repo: String,
+    number: u64,
+    action: PublishAction,
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -151,11 +203,21 @@ fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
                 status,
                 session_id: run.session_id,
                 output: run.output,
+                final_answer: run.final_answer,
                 exit_code: run.exit_code,
                 started_at: run.started_at,
                 finished_at: run.finished_at,
                 log_path: run.log_path.map(PathBuf::from),
                 control: None,
+                publish_base: run.publish_base,
+                publish_commit: run.publish_commit,
+                publish_tag: run.publish_tag,
+                comment_id: run.comment_id,
+                comment_url: run.comment_url,
+                commented_at: run.commented_at,
+                closed_at: run.closed_at,
+                publish_error: run.publish_error,
+                publishing: false,
             };
             (run.repo, run.number, entry)
         })
@@ -255,6 +317,10 @@ fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn short_hash(hash: &str) -> String {
+    hash.chars().take(7).collect()
 }
 
 fn run_status_style(status: RunStatus) -> (&'static str, u32) {
@@ -491,6 +557,7 @@ pub struct OopsHelper {
     window_handle: Option<AnyWindowHandle>,
     last_persist: Option<Instant>,
     dispatch_error: Option<String>,
+    publish_confirm: Option<PublishConfirm>,
     runs: HashMap<(String, u64), RunEntry>,
     queue: VecDeque<(String, u64)>,
     active_run: Option<(String, u64)>,
@@ -561,6 +628,7 @@ impl OopsHelper {
             window_handle: None,
             last_persist: None,
             dispatch_error: None,
+            publish_confirm: None,
             runs,
             queue: VecDeque::new(),
             active_run: None,
@@ -687,6 +755,7 @@ impl OopsHelper {
                 status: entry.status,
                 session_id: entry.session_id.clone(),
                 output: entry.output.clone(),
+                final_answer: entry.final_answer.clone(),
                 exit_code: entry.exit_code,
                 started_at: entry.started_at.clone(),
                 finished_at: entry.finished_at.clone(),
@@ -694,6 +763,14 @@ impl OopsHelper {
                     .log_path
                     .as_ref()
                     .map(|path| path.to_string_lossy().into_owned()),
+                publish_base: entry.publish_base.clone(),
+                publish_commit: entry.publish_commit.clone(),
+                publish_tag: entry.publish_tag.clone(),
+                comment_id: entry.comment_id,
+                comment_url: entry.comment_url.clone(),
+                commented_at: entry.commented_at.clone(),
+                closed_at: entry.closed_at.clone(),
+                publish_error: entry.publish_error.clone(),
             })
             .collect();
         runs.sort_by(|a, b| (&a.repo, a.number).cmp(&(&b.repo, b.number)));
@@ -765,6 +842,7 @@ impl OopsHelper {
         self.selected_id = None;
         self.error = None;
         self.dispatch_error = None;
+        self.publish_confirm = None;
         self.loading = true;
         self.loading_more = false;
         self.has_more = false;
@@ -876,6 +954,7 @@ impl OopsHelper {
     fn select_issue(&mut self, id: u64, cx: &mut Context<Self>) {
         self.selected_id = Some(id);
         self.dispatch_error = None;
+        self.publish_confirm = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
     }
@@ -1160,6 +1239,12 @@ impl OopsHelper {
                             entry.output = snapshot.output.clone();
                             changed = true;
                         }
+                        if !snapshot.final_answer.is_empty()
+                            && entry.final_answer != snapshot.final_answer
+                        {
+                            entry.final_answer = snapshot.final_answer.clone();
+                            changed = true;
+                        }
                         if entry.exit_code != snapshot.exit_code {
                             entry.exit_code = snapshot.exit_code;
                             changed = true;
@@ -1215,6 +1300,229 @@ impl OopsHelper {
                 cx.notify();
             }
             _ => {}
+        }
+    }
+
+    fn publish_token_missing(&mut self, key: &(String, u64)) {
+        if let Some(entry) = self.runs.get_mut(key) {
+            entry.publish_error = Some(
+                "发布需要 GitHub Token：请在左侧填写 Token 或设置 GITHUB_TOKEN 环境变量。"
+                    .to_string(),
+            );
+        }
+    }
+
+    fn begin_publish(&mut self, number: u64, close: bool, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(entry) = self.runs.get(&key) else {
+            return;
+        };
+        if entry.status != RunStatus::Done || entry.publishing || entry.comment_url.is_some() {
+            return;
+        }
+        if self.current_token(cx).is_none() {
+            self.publish_token_missing(&key);
+            cx.notify();
+            return;
+        }
+        self.publish_confirm = Some(PublishConfirm {
+            repo: key.0,
+            number,
+            action: PublishAction::Publish { close },
+        });
+        cx.notify();
+    }
+
+    fn begin_close_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(entry) = self.runs.get(&key) else {
+            return;
+        };
+        if entry.publishing || entry.closed_at.is_some() {
+            return;
+        }
+        if self.current_token(cx).is_none() {
+            self.publish_token_missing(&key);
+            cx.notify();
+            return;
+        }
+        self.publish_confirm = Some(PublishConfirm {
+            repo: key.0,
+            number,
+            action: PublishAction::CloseOnly,
+        });
+        cx.notify();
+    }
+
+    fn cancel_publish_confirm(&mut self, cx: &mut Context<Self>) {
+        self.publish_confirm = None;
+        cx.notify();
+    }
+
+    fn apply_publish_progress(&mut self, key: &(String, u64), progress: PublishProgress) {
+        let mut closed = false;
+        if let Some(entry) = self.runs.get_mut(key) {
+            if let Some(base) = progress.base_branch {
+                entry.publish_base = Some(base);
+            }
+            if let Some(commit) = progress.commit_hash {
+                entry.publish_commit = Some(commit);
+            }
+            if let Some(tag) = progress.tag {
+                entry.publish_tag = Some(tag);
+            }
+            if let Some(comment) = progress.comment {
+                entry.comment_id = Some(comment.id);
+                entry.comment_url = Some(comment.html_url);
+                if entry.commented_at.is_none() {
+                    entry.commented_at = Some(now_hms());
+                }
+            }
+            if progress.closed {
+                entry.closed_at = Some(now_hms());
+                entry.issue.state = "closed".to_string();
+                closed = true;
+            }
+        }
+        if closed {
+            if let Some(issue) = self.issues.iter_mut().find(|issue| issue.number == key.1) {
+                issue.state = "closed".to_string();
+            }
+        }
+    }
+
+    /// Execute the confirmed publish / close action. GitHub writes and git
+    /// pushes happen only here, after an explicit user confirmation.
+    fn confirm_publish(&mut self, cx: &mut Context<Self>) {
+        let Some(confirm) = self.publish_confirm.take() else {
+            return;
+        };
+        let key = (confirm.repo.clone(), confirm.number);
+        let Some(token) = self.current_token(cx) else {
+            self.publish_token_missing(&key);
+            cx.notify();
+            return;
+        };
+
+        match confirm.action {
+            PublishAction::CloseOnly => {
+                let Some(entry) = self.runs.get(&key) else {
+                    return;
+                };
+                if entry.publishing || entry.closed_at.is_some() {
+                    return;
+                }
+                let (repo, number) = (confirm.repo.clone(), confirm.number);
+                if let Some(entry) = self.runs.get_mut(&key) {
+                    entry.publishing = true;
+                    entry.publish_error = None;
+                }
+                self.persist_runs(true);
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            github::close_issue(&repo, number, &token)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(()) => {
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publishing = false;
+                                }
+                                this.apply_publish_progress(
+                                    &key,
+                                    PublishProgress {
+                                        closed: true,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            Err(err) => {
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publishing = false;
+                                    entry.publish_error = Some(err);
+                                }
+                            }
+                        }
+                        this.persist_runs(true);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            PublishAction::Publish { close } => {
+                let Some(entry) = self.runs.get(&key) else {
+                    return;
+                };
+                if entry.status != RunStatus::Done
+                    || entry.publishing
+                    || entry.comment_url.is_some()
+                {
+                    return;
+                }
+                let repo = confirm.repo.clone();
+                let number = confirm.number;
+                let repo_dir = entry.repo_dir.clone();
+                let final_answer = entry.final_answer.clone();
+                let existing_comment_id = entry.comment_id;
+                if let Some(entry) = self.runs.get_mut(&key) {
+                    entry.publishing = true;
+                    entry.publish_error = None;
+                }
+                self.persist_runs(true);
+                cx.notify();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            publish::publish(&PublishRequest {
+                                repo: &repo,
+                                number,
+                                repo_dir: &repo_dir,
+                                final_answer: &final_answer,
+                                token: &token,
+                                existing_comment_id,
+                                close_issue: close,
+                            })
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(outcome) => {
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publishing = false;
+                                }
+                                this.apply_publish_progress(
+                                    &key,
+                                    PublishProgress {
+                                        base_branch: Some(outcome.base_branch),
+                                        commit_hash: Some(outcome.commit_hash),
+                                        tag: Some(outcome.tag),
+                                        comment: Some(outcome.comment),
+                                        closed: outcome.closed,
+                                    },
+                                );
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publish_error = None;
+                                }
+                            }
+                            Err(err) => {
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publishing = false;
+                                }
+                                this.apply_publish_progress(&key, err.progress);
+                                if let Some(entry) = this.runs.get_mut(&key) {
+                                    entry.publish_error = Some(err.message);
+                                }
+                            }
+                        }
+                        this.persist_runs(true);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
         }
     }
 
@@ -2223,6 +2531,369 @@ impl OopsHelper {
                         .child(format!("完整日志：{}", log_path.to_string_lossy())),
                 );
             }
+
+            let publishable = entry.status == RunStatus::Done
+                || entry.comment_url.is_some()
+                || entry.closed_at.is_some();
+            if publishable {
+                let issue_number = issue.number;
+                let confirm = self
+                    .publish_confirm
+                    .as_ref()
+                    .filter(|confirm| confirm.repo == key.0 && confirm.number == issue_number)
+                    .map(|confirm| confirm.action);
+                let published = entry.comment_url.is_some();
+
+                card = card.child(
+                    div()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(rgb(theme::BORDER_SOFT))
+                        .my(px(2.)),
+                );
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("发布到 GitHub"),
+                        )
+                        .when(published, |element| {
+                            element.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::OPEN))
+                                    .child("已回复 Issue"),
+                            )
+                        })
+                        .when(entry.publishing, |element| {
+                            element.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child("发布中…"),
+                            )
+                        }),
+                );
+
+                if !published {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!(
+                                "发布时会把分支 oopshelper/issue-{issue_number} 合并到主分支并推送，创建并推送下一个 v* 标签（触发仓库的打包 Action），然后回复本 issue（附带 commit hash 与标签）。",
+                            )),
+                    );
+
+                    let summary = entry.final_answer.trim();
+                    let preview_lines: Vec<String> = if summary.is_empty() {
+                        vec!["（omp 未返回文本总结，发布时将使用默认说明）".to_string()]
+                    } else {
+                        summary
+                            .lines()
+                            .take(8)
+                            .map(|line| {
+                                if line.chars().count() > 200 {
+                                    let mut clipped: String = line.chars().take(200).collect();
+                                    clipped.push('…');
+                                    clipped
+                                } else {
+                                    line.to_string()
+                                }
+                            })
+                            .collect()
+                    };
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::FRAME))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SOFT))
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child("回复内容预览（发布时自动补全 commit / tag）"),
+                            )
+                            .children(preview_lines.into_iter().map(|line| div().child(line))),
+                    );
+
+                    if !entry.publishing {
+                        let publish_button = div()
+                            .id(("publish-button", issue_number))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::ACCENT_FILL))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ON_ACCENT))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                            .child("发布")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.begin_publish(issue_number, false, cx)
+                            }));
+                        let publish_close_button = div()
+                            .id(("publish-close-button", issue_number))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_FILL))
+                            .bg(rgb(theme::CARD))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::HOVER)))
+                            .child("发布并关闭 Issue")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.begin_publish(issue_number, true, cx)
+                            }));
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(publish_button)
+                                .child(publish_close_button),
+                        );
+                    }
+
+                    if let Some(PublishAction::Publish { close }) = confirm {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::POPUP))
+                                .border_1()
+                                .border_color(rgb(theme::ACCENT_FILL))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(format!(
+                                            "确认发布 issue #{issue_number}？将合并 oopshelper/issue-{issue_number} 到主分支、推送并创建 v* 标签（触发打包 Action）、回复本 issue{}。",
+                                            if close { "，并关闭 issue" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("confirm-publish-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(theme::ACCENT_FILL))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ON_ACCENT))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style.bg(rgb(theme::ACCENT_FILL_HOVER))
+                                                })
+                                                .child("确认发布")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_publish(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cancel-publish-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(theme::BORDER))
+                                                .bg(rgb(theme::CARD))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                                .child("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_publish_confirm(cx)
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                } else {
+                    let mut info_parts = Vec::new();
+                    if let Some(base) = &entry.publish_base {
+                        info_parts.push(format!("已合并到 {base}"));
+                    }
+                    if let Some(commit) = &entry.publish_commit {
+                        info_parts.push(format!("提交 {}", short_hash(commit)));
+                    }
+                    if let Some(tag) = &entry.publish_tag {
+                        info_parts.push(format!("标签 {tag}"));
+                    }
+                    if let Some(time) = &entry.commented_at {
+                        info_parts.push(format!("回复于 {time}"));
+                    }
+                    if !info_parts.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(info_parts.join(" · ")),
+                        );
+                    }
+                    if let Some(url) = &entry.comment_url {
+                        let url = url.clone();
+                        card = card.child(
+                            div()
+                                .id(("view-comment-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .bg(rgb(theme::CARD))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(theme::HOVER))
+                                        .text_color(rgb(theme::ACCENT))
+                                })
+                                .child("查看回复 ↗")
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                        );
+                    }
+                    if let Some(closed_at) = &entry.closed_at {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::CLOSED))
+                                .child(format!("Issue 已关闭 · {closed_at}")),
+                        );
+                    } else if !entry.publishing {
+                        card = card.child(
+                            div()
+                                .id(("close-issue-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .bg(rgb(theme::CARD))
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::CLOSED))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .child("关闭 Issue")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.begin_close_issue(issue_number, cx)
+                                })),
+                        );
+                    }
+                    if confirm == Some(PublishAction::CloseOnly) {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::POPUP))
+                                .border_1()
+                                .border_color(rgb(theme::CLOSED))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(format!("确认关闭 issue #{issue_number}？")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("confirm-close-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(theme::CLOSED))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ON_ACCENT))
+                                                .cursor_pointer()
+                                                .child("确认关闭")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_publish(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cancel-close-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(theme::BORDER))
+                                                .bg(rgb(theme::CARD))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                                .child("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_publish_confirm(cx)
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+
+                if let Some(error) = &entry.publish_error {
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::ERROR))
+                            .child(error.clone()),
+                    );
+                }
+            }
         } else {
             if let Some(error) = &self.dispatch_error {
                 card = card.child(
@@ -2717,6 +3388,54 @@ mod tests {
         assert_eq!(running.log_path.as_deref(), Some(std::path::Path::new("D:/logs/r.log")));
         assert_eq!(loaded[1].2.status, RunStatus::Done);
         assert!(parse_persisted_runs("not json").is_empty());
+    }
+
+    #[test]
+    fn persisted_publish_state_is_restored() {
+        let issue = sample_issue();
+        let text = serde_json::json!({
+            "runs": [{
+                "repo": "o/r",
+                "number": 42,
+                "issue": issue,
+                "repo_dir": "D:/repo",
+                "status": "done",
+                "session_id": "11111111-1111-4111-8111-111111111111",
+                "output": "log",
+                "final_answer": "修复总结",
+                "exit_code": 0,
+                "started_at": "10:00:00",
+                "finished_at": "10:05:00",
+                "log_path": null,
+                "publish_base": "main",
+                "publish_commit": "cda6d61f13a9ea4416c97ec705d048403f2b7558",
+                "publish_tag": "v0.2.35",
+                "comment_id": 77,
+                "comment_url": "https://github.com/o/r/issues/42#issuecomment-77",
+                "commented_at": "10:06:00",
+                "closed_at": "10:06:01",
+                "publish_error": null
+            }]
+        })
+        .to_string();
+        let loaded = parse_persisted_runs(&text);
+        assert_eq!(loaded.len(), 1);
+        let entry = &loaded[0].2;
+        assert_eq!(entry.final_answer, "修复总结");
+        assert_eq!(entry.publish_base.as_deref(), Some("main"));
+        assert_eq!(
+            entry.publish_commit.as_deref(),
+            Some("cda6d61f13a9ea4416c97ec705d048403f2b7558")
+        );
+        assert_eq!(entry.publish_tag.as_deref(), Some("v0.2.35"));
+        assert_eq!(entry.comment_id, Some(77));
+        assert_eq!(
+            entry.comment_url.as_deref(),
+            Some("https://github.com/o/r/issues/42#issuecomment-77")
+        );
+        assert_eq!(entry.commented_at.as_deref(), Some("10:06:00"));
+        assert_eq!(entry.closed_at.as_deref(), Some("10:06:01"));
+        assert!(!entry.publishing);
     }
 
     #[test]

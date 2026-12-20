@@ -4,6 +4,7 @@ mod app;
 mod github;
 mod input;
 mod omp;
+mod publish;
 mod theme;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
