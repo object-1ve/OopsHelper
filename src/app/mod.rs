@@ -9,7 +9,7 @@
 //! - `titlebar.rs`: custom titlebar, window buttons, top action bar
 //! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
-//! - `settings.rs`: settings modal (GitHub token persistence)
+//! - `settings.rs`: settings modal (GitHub token + configured repos)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
 //! - `tests.rs`: unit tests
 
@@ -60,6 +60,47 @@ fn initial_repo(saved: Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
 
+/// Load per-repo local clone directories, normalizing keys and migrating the
+/// legacy single `local_repo_dir` into the active repo when needed.
+fn normalize_repo_dirs(
+    saved_dirs: Option<HashMap<String, String>>,
+    legacy_local_dir: Option<&str>,
+    current_repo: &str,
+) -> HashMap<String, String> {
+    let mut dirs = HashMap::new();
+    if let Some(saved_dirs) = saved_dirs {
+        for (repo, dir) in saved_dirs {
+            if let Some(repo) = github::normalize_repo(&repo) {
+                let dir = dir.trim().to_string();
+                if !dir.is_empty() {
+                    dirs.insert(repo, dir);
+                }
+            }
+        }
+    }
+    if let Some(legacy) = legacy_local_dir.map(str::trim).filter(|dir| !dir.is_empty()) {
+        dirs.entry(current_repo.to_string())
+            .or_insert_with(|| legacy.to_string());
+    }
+    dirs
+}
+
+/// Normalize, dedupe and order configured repos; the active repo is always present.
+fn normalize_repo_list(repos: Vec<String>, current: &str) -> Vec<String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for repo in repos {
+        if let Some(repo) = github::normalize_repo(&repo) {
+            if !normalized.contains(&repo) {
+                normalized.push(repo);
+            }
+        }
+    }
+    if !normalized.iter().any(|repo| repo == current) {
+        normalized.insert(0, current.to_string());
+    }
+    normalized
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum StateFilter {
     Open,
@@ -98,8 +139,14 @@ impl StateFilter {
 #[derive(Serialize, Deserialize, Default)]
 struct SavedConfig {
     repo: Option<String>,
+    /// Configured repositories (normalized `owner/repo`), switchable from the sidebar.
+    #[serde(default)]
+    repos: Option<Vec<String>>,
     state: Option<String>,
     local_repo_dir: Option<String>,
+    /// Per-repo local clone directories, keyed by normalized `owner/repo`.
+    #[serde(default)]
+    repo_dirs: Option<HashMap<String, String>>,
     auto_dispatch: Option<bool>,
     auto_resume: Option<bool>,
     /// GitHub token saved from the settings modal (stored as plain text in config.json).
@@ -213,9 +260,11 @@ pub struct OopsHelper {
     token_input: Entity<TextInput>,
     filter_input: Entity<TextInput>,
     repo_dir_input: Entity<TextInput>,
+    settings_repo_input: Entity<TextInput>,
     env_token: Option<String>,
     saved_token: Option<String>,
     settings_open: bool,
+    settings_error: Option<String>,
 
     omp_program: String,
     auto_dispatch: bool,
@@ -232,6 +281,8 @@ pub struct OopsHelper {
 
     state_filter: StateFilter,
     repo: String,
+    repos: Vec<String>,
+    repo_dirs: HashMap<String, String>,
     issues: Vec<Issue>,
     selected_id: Option<u64>,
 
@@ -250,7 +301,18 @@ pub struct OopsHelper {
 impl OopsHelper {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let saved = load_config();
-        let repo = initial_repo(saved.repo);
+        let saved_repos = saved.repos.clone().unwrap_or_default();
+        let repo = match saved.repo.clone() {
+            Some(raw) => initial_repo(Some(raw)),
+            None => saved_repos
+                .iter()
+                .find_map(|repo| github::normalize_repo(repo))
+                .unwrap_or_else(|| DEFAULT_REPO.to_string()),
+        };
+        let repos = normalize_repo_list(saved_repos, &repo);
+        let repo_dirs =
+            normalize_repo_dirs(saved.repo_dirs.clone(), saved.local_repo_dir.as_deref(), &repo);
+        let local_repo_dir = repo_dirs.get(&repo).cloned().unwrap_or_default();
         let state_filter = match saved.state.as_deref() {
             Some("closed") => StateFilter::Closed,
             Some("all") => StateFilter::All,
@@ -268,7 +330,10 @@ impl OopsHelper {
             .map(str::to_string);
 
         let repo_input = cx.new(|cx| {
-            TextInput::new("owner/repo，如 object-1ve/OopsEditor", repo.clone(), cx)
+            TextInput::new("owner/repo 或 GitHub URL", repo.clone(), cx)
+        });
+        let settings_repo_input = cx.new(|cx| {
+            TextInput::new("https://github.com/owner/repo 或 owner/repo", "", cx)
         });
         let token_input = cx.new(|cx| {
             TextInput::new_secret(
@@ -279,7 +344,6 @@ impl OopsHelper {
         });
         let filter_input =
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
-        let local_repo_dir = saved.local_repo_dir.unwrap_or_default();
         let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
         let auto_resume = saved.auto_resume.unwrap_or(false);
         let repo_dir_input = cx.new(|cx| {
@@ -297,9 +361,11 @@ impl OopsHelper {
             token_input,
             filter_input,
             repo_dir_input,
+            settings_repo_input,
             env_token,
             saved_token,
             settings_open: false,
+            settings_error: None,
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
             auto_resume,
@@ -314,6 +380,8 @@ impl OopsHelper {
             active_run: None,
             state_filter,
             repo,
+            repos,
+            repo_dirs,
             issues: Vec::new(),
             selected_id: None,
             loading: false,
@@ -376,7 +444,18 @@ impl OopsHelper {
         let state = self.state_filter.query().to_string();
         let token = self.current_token();
 
+        if repo != self.repo {
+            // Persist the previous repo's local directory before swapping inputs.
+            self.remember_repo_dir(cx);
+            let next_dir = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
+            self.repo_dir_input
+                .update(cx, |input, cx| input.set_content(next_dir, cx));
+        }
+        if !self.repos.contains(&repo) {
+            self.repos.push(repo.clone());
+        }
         self.repo = repo.clone();
+        self.save_config(cx);
         self.issues.clear();
         self.selected_id = None;
         self.error = None;
@@ -501,6 +580,16 @@ impl OopsHelper {
     fn current_repo_dir(&self, cx: &mut Context<Self>) -> Result<PathBuf, String> {
         let raw = self.repo_dir_input.read(cx).content().to_string();
         validate_local_repo(&raw)
+    }
+
+    /// Switch the active repository from the configured list and reload its issues.
+    pub(super) fn switch_repo(&mut self, repo: String, cx: &mut Context<Self>) {
+        if repo == self.repo && !self.loading {
+            return;
+        }
+        self.repo_input
+            .update(cx, |input, cx| input.set_content(repo, cx));
+        self.refresh(cx);
     }
 
     pub(super) fn visible_issues<'a>(&'a self, cx: &mut Context<Self>) -> Vec<&'a Issue> {

@@ -201,14 +201,99 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     let old: SavedConfig =
         serde_json::from_str(r#"{"repo":"o/r","auto_dispatch":false}"#).unwrap();
     assert_eq!(old.token, None);
+    assert_eq!(old.repos, None);
 
+    let mut dirs = std::collections::HashMap::new();
+    dirs.insert(
+        "object-1ve/OopsLauncher".to_string(),
+        "D:\\repos\\OopsLauncher".to_string(),
+    );
     let config = SavedConfig {
         token: Some("ghp_test".into()),
+        repos: Some(vec![
+            "object-1ve/OopsEditor".into(),
+            "object-1ve/OopsLauncher".into(),
+        ]),
+        repo_dirs: Some(dirs),
         ..Default::default()
     };
     let text = serde_json::to_string(&config).unwrap();
     let back: SavedConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(back.token.as_deref(), Some("ghp_test"));
+    assert_eq!(
+        back.repos,
+        Some(vec![
+            "object-1ve/OopsEditor".to_string(),
+            "object-1ve/OopsLauncher".to_string()
+        ])
+    );
+    assert_eq!(
+        back.repo_dirs
+            .as_ref()
+            .and_then(|dirs| dirs.get("object-1ve/OopsLauncher"))
+            .map(String::as_str),
+        Some("D:\\repos\\OopsLauncher")
+    );
+}
+
+#[test]
+fn repo_dirs_normalize_and_migrate_legacy_dir() {
+    let mut saved = std::collections::HashMap::new();
+    saved.insert(
+        "https://github.com/object-1ve/OopsLauncher".to_string(),
+        " D:\\oops_try\\OopsLauncher ".to_string(),
+    );
+    saved.insert(String::new(), "ignored".to_string());
+    let dirs = normalize_repo_dirs(
+        Some(saved),
+        Some("D:\\oops_try\\OopsEditor"),
+        "object-1ve/OopsEditor",
+    );
+    assert_eq!(
+        dirs.get("object-1ve/OopsLauncher").map(String::as_str),
+        Some("D:\\oops_try\\OopsLauncher")
+    );
+    assert_eq!(
+        dirs.get("object-1ve/OopsEditor").map(String::as_str),
+        Some("D:\\oops_try\\OopsEditor")
+    );
+    assert_eq!(dirs.len(), 2);
+
+    // An existing per-repo entry wins over the legacy single field.
+    let mut saved = std::collections::HashMap::new();
+    saved.insert("object-1ve/OopsEditor".to_string(), "D:\\new".to_string());
+    let dirs = normalize_repo_dirs(Some(saved), Some("D:\\legacy"), "object-1ve/OopsEditor");
+    assert_eq!(
+        dirs.get("object-1ve/OopsEditor").map(String::as_str),
+        Some("D:\\new")
+    );
+}
+
+#[test]
+fn repo_list_normalizes_dedupes_and_includes_current() {
+    let repos = normalize_repo_list(
+        vec![
+            "https://github.com/object-1ve/OopsLauncher".into(),
+            "object-1ve/OopsEditor/".into(),
+            "object-1ve/OopsLauncher".into(),
+            "not a repo".into(),
+        ],
+        "object-1ve/OopsEditor",
+    );
+    assert_eq!(
+        repos,
+        vec![
+            "object-1ve/OopsLauncher".to_string(),
+            "object-1ve/OopsEditor".to_string()
+        ]
+    );
+
+    let repos = normalize_repo_list(
+        vec!["https://github.com/object-1ve/OopsLauncher".into()],
+        "object-1ve/OopsEditor",
+    );
+    assert_eq!(repos[0], "object-1ve/OopsEditor");
+    assert!(repos.contains(&"object-1ve/OopsLauncher".to_string()));
 }
 
 #[test]

@@ -2,8 +2,9 @@
 
 use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
-use super::OopsHelper;
 use super::persistence::config_path;
+use super::{DEFAULT_REPO, OopsHelper};
+use crate::github;
 use crate::theme;
 
 impl OopsHelper {
@@ -11,6 +12,9 @@ impl OopsHelper {
         let current = self.saved_token.clone().unwrap_or_default();
         self.token_input
             .update(cx, |input, cx| input.set_content(current, cx));
+        self.settings_repo_input
+            .update(cx, |input, cx| input.set_content("", cx));
+        self.settings_error = None;
         self.settings_open = true;
         cx.notify();
     }
@@ -20,10 +24,59 @@ impl OopsHelper {
             return;
         }
         self.settings_open = false;
+        self.settings_error = None;
         let current = self.saved_token.clone().unwrap_or_default();
         self.token_input
             .update(cx, |input, cx| input.set_content(current, cx));
         cx.notify();
+    }
+
+    pub(super) fn add_repo_from_settings(&mut self, cx: &mut Context<Self>) {
+        let raw = self.settings_repo_input.read(cx).content().trim().to_string();
+        let Some(repo) = github::normalize_repo(&raw) else {
+            self.settings_error = Some(
+                "仓库格式无效：请输入 owner/repo 或 GitHub URL（如 https://github.com/owner/repo）"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if !self.repos.contains(&repo) {
+            self.repos.push(repo);
+        }
+        self.settings_repo_input
+            .update(cx, |input, cx| input.set_content("", cx));
+        self.settings_error = None;
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_repo(&mut self, repo: &str, cx: &mut Context<Self>) {
+        let was_active = self.repo == repo;
+        self.repos.retain(|existing| existing != repo);
+        self.repo_dirs.remove(repo);
+        if self.repos.is_empty() {
+            let fallback = if was_active {
+                DEFAULT_REPO.to_string()
+            } else {
+                self.repo.clone()
+            };
+            self.repos.push(fallback);
+        }
+        self.settings_error = None;
+        if was_active {
+            let next = self.repos[0].clone();
+            let next_dir = self.repo_dirs.get(&next).cloned().unwrap_or_default();
+            self.repo = next.clone();
+            self.repo_input
+                .update(cx, |input, cx| input.set_content(next, cx));
+            self.repo_dir_input
+                .update(cx, |input, cx| input.set_content(next_dir, cx));
+            self.refresh(cx);
+        } else {
+            self.save_config(cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
@@ -131,6 +184,120 @@ impl OopsHelper {
                             .text_color(rgb(theme::TEXT_DIM))
                             .child(config_hint),
                     )
+                    .child(
+                        div()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(rgb(theme::BORDER_SOFT))
+                            .my(px(2.)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("GITHUB 仓库"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-repo-list")
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .max_h(px(150.))
+                            .overflow_y_scroll()
+                            .children(self.repos.iter().enumerate().map(|(index, repo)| {
+                                let active = repo == &self.repo;
+                                let remove_target = repo.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .px(px(8.))
+                                    .py(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme::FRAME))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(repo.clone()),
+                                            )
+                                            .when(active, |element| {
+                                                element.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(theme::SELECTION))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme::ACCENT))
+                                                        .child("当前"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("settings-remove-repo", index))
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::ERROR))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::HOVER)))
+                                            .child("移除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_repo(&remove_target, cx)
+                                            })),
+                                    )
+                            })),
+                    )
+                    .child(self.settings_repo_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .id("settings-add-repo-button")
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(theme::ACCENT_FILL))
+                                    .bg(rgb(theme::CARD))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                                    .child("添加仓库")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_repo_from_settings(cx)
+                                    })),
+                            ),
+                    )
+                    .when(self.settings_error.is_some(), |element| {
+                        element.child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(17.))
+                                .text_color(rgb(theme::ERROR))
+                                .child(self.settings_error.clone().unwrap_or_default()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

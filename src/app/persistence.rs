@@ -127,15 +127,28 @@ pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
 }
 
 impl OopsHelper {
-    pub(super) fn save_config(&self, cx: &mut Context<Self>) {
+    /// Copy the local repo path input into the per-repo map for the active repo.
+    pub(super) fn remember_repo_dir(&mut self, cx: &mut Context<Self>) {
+        let dir = self.repo_dir_input.read(cx).content().trim().to_string();
+        if dir.is_empty() {
+            self.repo_dirs.remove(&self.repo);
+        } else {
+            self.repo_dirs.insert(self.repo.clone(), dir);
+        }
+    }
+
+    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
+        self.remember_repo_dir(cx);
         let Some(path) = config_path() else {
             return;
         };
-        let local_repo_dir = self.repo_dir_input.read(cx).content().trim().to_string();
+        let local_repo_dir = self.repo_dirs.get(&self.repo).cloned().unwrap_or_default();
         let config = SavedConfig {
             repo: Some(self.repo.clone()),
+            repos: Some(self.repos.clone()),
             state: Some(self.state_filter.query().to_string()),
             local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
+            repo_dirs: Some(self.repo_dirs.clone()),
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
             token: self.saved_token.clone(),

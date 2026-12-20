@@ -21,6 +21,7 @@ impl OopsHelper {
         if self.shutting_down {
             return false;
         }
+        self.save_config(cx);
         let has_active = self
             .runs
             .values()

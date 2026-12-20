@@ -227,6 +227,45 @@ impl OopsHelper {
                     .child("重启后自动继续已暂停任务"),
             );
 
+        let repo_chips = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(5.))
+            .children(self.repos.iter().enumerate().map(|(index, repo)| {
+                let active = repo == &self.repo;
+                let repo_name = repo.clone();
+                div()
+                    .id(("repo-chip", index))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .text_size(px(11.))
+                    .text_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::TEXT_MUTED)
+                    })
+                    .when(active, |element| {
+                        element
+                            .bg(rgb(theme::SELECTION))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |element| {
+                        element
+                            .bg(rgb(theme::POPUP))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .cursor_pointer()
+                            .hover(|style| {
+                                style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT))
+                            })
+                    })
+                    .child(repo.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.switch_repo(repo_name.clone(), cx)
+                    }))
+            }));
+
         let controls = div()
             .flex_none()
             .px(px(14.))
@@ -242,10 +281,19 @@ impl OopsHelper {
                     .px(px(2.))
                     .text_size(px(10.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("GitHub Token 在右上角 ⚙ 设置中配置"),
+                    .child("输入 owner/repo 或 GitHub URL 后点「拉取 Issues」添加并切换"),
             )
             .child(div().h(px(2.)))
             .child(fetch_button)
+            .child(field_label("已配置仓库（点击切换）"))
+            .child(repo_chips)
+            .child(
+                div()
+                    .px(px(2.))
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("GitHub Token 在右上角 ⚙ 设置中配置"),
+            )
             .child(div().h(px(2.)))
             .child(state_tabs)
             .child(self.filter_input.clone())
