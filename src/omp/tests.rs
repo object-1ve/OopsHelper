@@ -1,0 +1,251 @@
+use super::prompt::MAX_BODY_CHARS;
+use super::rpc::{MAX_OUTPUT_BYTES, append_bounded, handle_frame, strip_ansi};
+use super::*;
+use crate::github::{Issue, Label, User};
+
+fn sample_issue(body: Option<&str>) -> Issue {
+    Issue {
+        id: 7,
+        number: 42,
+        title: "Crash on startup".into(),
+        body: body.map(str::to_string),
+        state: "open".into(),
+        user: Some(User {
+            login: "alice".into(),
+        }),
+        labels: vec![Label {
+            name: "bug".into(),
+            color: Some("d73a4a".into()),
+        }],
+        comments: 1,
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-02T00:00:00Z".into(),
+        html_url: "https://github.com/o/r/issues/42".into(),
+        pull_request: None,
+    }
+}
+
+#[test]
+fn prompt_contains_issue_context_and_branch_rules() {
+    let prompt = build_prompt("o/r", &sample_issue(Some("Steps to reproduce")));
+    assert!(prompt.contains("o/r#42"));
+    assert!(prompt.contains("Crash on startup"));
+    assert!(prompt.contains("oopshelper/issue-42"));
+    assert!(prompt.contains("Steps to reproduce"));
+    assert!(prompt.contains("不要执行 `git push`"));
+    assert!(prompt.contains("@alice"));
+    assert!(prompt.contains("bug"));
+}
+
+#[test]
+fn resume_prompt_continues_existing_session() {
+    let prompt = build_resume_prompt("o/r", &sample_issue(Some("Steps")));
+    assert!(prompt.contains("继续修复"));
+    assert!(prompt.contains("oopshelper/issue-42"));
+    assert!(prompt.contains("git status"));
+    assert!(prompt.contains("不要执行 `git push`"));
+}
+
+#[test]
+fn prompt_handles_missing_body_and_truncates_large_body() {
+    let empty = build_prompt("o/r", &sample_issue(None));
+    assert!(empty.contains("（无正文）"));
+
+    let huge = "x".repeat(MAX_BODY_CHARS + 10);
+    let truncated = build_prompt("o/r", &sample_issue(Some(&huge)));
+    assert!(truncated.contains("已截断"));
+    assert!(!truncated.contains(&huge));
+}
+
+#[test]
+fn ansi_sequences_are_stripped() {
+    assert_eq!(strip_ansi("\u{1b}[32mhello\u{1b}[0m world"), "hello world");
+    assert_eq!(strip_ansi("plain text"), "plain text");
+}
+
+#[test]
+fn append_bounded_keeps_tail_on_char_boundary() {
+    let mut output = String::new();
+    for index in 0..5000 {
+        append_bounded(&mut output, &format!("第{index}行 some log text"));
+    }
+    assert!(output.len() <= MAX_OUTPUT_BYTES + 64);
+    assert!(output.contains("第4999行"));
+    assert!(output.is_char_boundary(0));
+}
+
+#[test]
+fn session_ids_are_uuid_v4_shaped() {
+    let id = new_session_id();
+    assert_eq!(id.len(), 36);
+    let parts: Vec<&str> = id.split('-').collect();
+    assert_eq!(
+        parts.iter().map(|part| part.len()).collect::<Vec<_>>(),
+        vec![8, 4, 4, 4, 12]
+    );
+    assert!(parts[2].starts_with('4'));
+    assert!(matches!(parts[3].as_bytes()[0], b'8' | b'9' | b'a' | b'b'));
+    assert!(id.chars().all(|ch| ch.is_ascii_hexdigit() || ch == '-'));
+    assert_eq!(id, id.to_lowercase());
+}
+
+fn frame(value: Value) -> Value {
+    value
+}
+
+#[test]
+fn rpc_text_and_tool_events_are_rendered() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "text_delta", "delta": "你好"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "bash",
+            "args": {"command": "cargo test"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolName": "bash",
+            "isError": false
+        })),
+    );
+    let output = shared.snapshot().output;
+    assert!(output.contains("你好"));
+    assert!(output.contains("[工具] bash · cargo test"));
+    assert!(output.contains("[工具完成] bash"));
+}
+
+#[test]
+fn rpc_prompt_result_completes_or_fails_run() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "prompt_result",
+            "status": "completed",
+            "sessionSettled": true
+        })),
+    );
+    assert_eq!(shared.snapshot().status, RunStatus::Done);
+
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "prompt_result",
+            "status": "error",
+            "error": {"message": "provider down"}
+        })),
+    );
+    let snapshot = shared.snapshot();
+    assert_eq!(snapshot.status, RunStatus::Failed);
+    assert!(snapshot.output.contains("provider down"));
+}
+
+#[test]
+fn rpc_message_end_captures_final_assistant_answer() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    // A tool-only assistant message must not overwrite anything.
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "toolCall", "id": "call_1"}]
+            }
+        })),
+    );
+    assert!(shared.snapshot().final_answer.is_empty());
+
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "hmm"},
+                    {"type": "text", "text": "问题原因：A\n修改文件：B"}
+                ]
+            }
+        })),
+    );
+    assert_eq!(
+        shared.snapshot().final_answer,
+        "问题原因：A\n修改文件：B"
+    );
+
+    // User messages are ignored.
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "user text"}]
+            }
+        })),
+    );
+    assert_eq!(
+        shared.snapshot().final_answer,
+        "问题原因：A\n修改文件：B"
+    );
+}
+
+#[test]
+fn rpc_prompt_result_waits_for_session_settled() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "prompt_result",
+            "status": "completed",
+            "sessionSettled": false
+        })),
+    );
+    assert_eq!(shared.snapshot().status, RunStatus::Running);
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({"type": "session_settled"})),
+    );
+    assert_eq!(shared.snapshot().status, RunStatus::Done);
+}

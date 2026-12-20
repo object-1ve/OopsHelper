@@ -1,0 +1,147 @@
+//! Small shared UI and pure helper functions for the app views.
+
+use gpui::{Div, FontWeight, div, prelude::*, px, rgb, rgba};
+
+use crate::github::Issue;
+use crate::omp::RunStatus;
+use crate::theme;
+
+pub(super) fn now_hms() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+pub(super) fn short_date(iso: &str) -> String {
+    match iso.get(0..10) {
+        Some(date) if date.len() == 10 => date.to_string(),
+        _ => iso.to_string(),
+    }
+}
+
+pub(super) fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .map(|line| {
+            if line.chars().count() > 220 {
+                let mut clipped: String = line.chars().take(220).collect();
+                clipped.push('…');
+                clipped
+            } else {
+                (*line).to_string()
+            }
+        })
+        .collect()
+}
+
+pub(super) fn short_hash(hash: &str) -> String {
+    hash.chars().take(7).collect()
+}
+
+pub(super) fn run_status_style(status: RunStatus) -> (&'static str, u32) {
+    match status {
+        RunStatus::Queued => ("排队中", theme::TEXT_MUTED),
+        RunStatus::Running => ("omp 修复中", theme::ACCENT),
+        RunStatus::Paused => ("已暂停 · 可继续", theme::PAUSED),
+        RunStatus::Done => ("已修复", theme::OPEN),
+        RunStatus::Failed => ("修复失败", theme::ERROR),
+        RunStatus::Stopped => ("已停止", theme::TEXT_MUTED),
+    }
+}
+
+pub(super) fn parse_hex_color(hex: &str) -> u32 {
+    u32::from_str_radix(hex.trim().trim_start_matches('#'), 16)
+        .ok()
+        .filter(|value| *value <= 0xFF_FFFF)
+        .unwrap_or(theme::TEXT_DIM)
+}
+
+pub(super) fn readable_label_color(hex: u32) -> u32 {
+    let r = ((hex >> 16) & 0xFF) as f32;
+    let g = ((hex >> 8) & 0xFF) as f32;
+    let b = (hex & 0xFF) as f32;
+    let luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+    if luminance <= 0.58 {
+        return hex;
+    }
+    // Darken light GitHub label colors so they stay legible on the light surface.
+    let mix = |channel: f32| -> u32 {
+        (channel * 0.52).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(r) << 16) | (mix(g) << 8) | mix(b)
+}
+
+pub(super) fn issue_matches(issue: &Issue, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if issue.title.to_lowercase().contains(query) {
+        return true;
+    }
+    if issue.number.to_string().contains(query) || format!("#{}", issue.number).contains(query) {
+        return true;
+    }
+    if issue
+        .user
+        .as_ref()
+        .is_some_and(|user| user.login.to_lowercase().contains(query))
+    {
+        return true;
+    }
+    issue
+        .labels
+        .iter()
+        .any(|label| label.name.to_lowercase().contains(query))
+}
+
+pub(super) fn field_label(text: &'static str) -> Div {
+    div()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(text)
+}
+
+pub(super) fn state_dot(state: &str) -> Div {
+    let color = if state == "open" {
+        theme::OPEN
+    } else {
+        theme::CLOSED
+    };
+    div()
+        .flex_none()
+        .size(px(9.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(color))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(div().size(px(3.)).rounded_full().bg(rgb(color)))
+}
+
+pub(super) fn state_badge(state: &str) -> Div {
+    let (label, color) = if state == "open" {
+        ("Open", theme::OPEN)
+    } else {
+        ("Closed", theme::CLOSED)
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded_full()
+        .bg(rgba((color << 8) | 0x22))
+        .border_1()
+        .border_color(rgba((color << 8) | 0x55))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(state_dot(state))
+        .child(label)
+}

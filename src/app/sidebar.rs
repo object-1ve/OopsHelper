@@ -1,0 +1,491 @@
+//! Left sidebar: repo/token inputs, filters, dispatch switches and issue list.
+
+use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+
+use super::widgets::{field_label, parse_hex_color, run_status_style, short_date, state_dot};
+use super::{OopsHelper, StateFilter};
+use crate::theme;
+
+impl OopsHelper {
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let visible = self.visible_issues(cx);
+        let count_text = if self.loading && self.issues.is_empty() {
+            "拉取中…".to_string()
+        } else {
+            format!("{} / {}", visible.len(), self.issues.len())
+        };
+
+        // Header with brand mark and refresh button.
+        let header = div()
+            .flex_none()
+            .h(px(48.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_BRIGHT))
+                            .child(if self.repo.is_empty() {
+                                "OopsHelper".to_string()
+                            } else {
+                                self.repo.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("Issue → omp 修复"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("refresh-button")
+                    .flex_none()
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .text_size(px(15.))
+                    .text_color(if self.loading {
+                        rgb(theme::TEXT_DIM)
+                    } else {
+                        rgb(theme::TEXT_MUTED)
+                    })
+                    .when(!self.loading, |element| {
+                        element
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::HOVER)).text_color(rgb(theme::ACCENT)))
+                    })
+                    .child("↻")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            );
+
+        // Controls: repo, token, fetch button, state filter, local filter.
+        let fetch_label = if self.loading { "拉取中…" } else { "拉取 Issues" };
+        let fetch_button = div()
+            .id("fetch-button")
+            .w_full()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .bg(if self.loading {
+                rgb(theme::POPUP)
+            } else {
+                rgb(theme::ACCENT_FILL)
+            })
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if self.loading {
+                rgb(theme::TEXT_MUTED)
+            } else {
+                rgb(theme::ON_ACCENT)
+            })
+            .when(!self.loading, |element| {
+                element
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+            })
+            .child(fetch_label)
+            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+
+        let state_tabs = div()
+            .flex()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(rgb(theme::FRAME))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .children(StateFilter::ALL.into_iter().map(|filter| {
+                let active = self.state_filter == filter;
+                div()
+                    .id(("state-tab", filter.index()))
+                    .flex_1()
+                    .h(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .text_size(px(12.))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::TEXT_MUTED)
+                    })
+                    .when(active, |element| element.bg(rgb(theme::SELECTION)))
+                    .when(!active, |element| {
+                        element
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT)))
+                    })
+                    .child(filter.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_state_filter(filter, cx)))
+            }));
+
+        let token_label = if self.env_token.is_some()
+            && self.token_input.read(cx).content().trim().is_empty()
+        {
+            "TOKEN（已读取环境变量 GITHUB_TOKEN）"
+        } else {
+            "TOKEN（可选 · 仅本次会话）"
+        };
+
+        let auto_box = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if self.auto_dispatch {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .bg(if self.auto_dispatch {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::POPUP)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::ON_ACCENT))
+            .child(if self.auto_dispatch { "✓" } else { "" });
+
+        let auto_row = div()
+            .id("auto-dispatch-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_dispatch(cx)))
+            .child(auto_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child("自动派发 open issue 到 omp"),
+            );
+
+        let resume_box = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if self.auto_resume {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .bg(if self.auto_resume {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::POPUP)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::ON_ACCENT))
+            .child(if self.auto_resume { "✓" } else { "" });
+
+        let resume_row = div()
+            .id("auto-resume-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_resume(cx)))
+            .child(resume_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child("重启后自动继续已暂停任务"),
+            );
+
+        let controls = div()
+            .flex_none()
+            .px(px(14.))
+            .pt(px(12.))
+            .pb(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .child(field_label("仓库 REPOSITORY"))
+            .child(self.repo_input.clone())
+            .child(field_label(token_label))
+            .child(self.token_input.clone())
+            .child(div().h(px(2.)))
+            .child(fetch_button)
+            .child(div().h(px(2.)))
+            .child(state_tabs)
+            .child(self.filter_input.clone())
+            .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
+            .child(field_label("本地仓库路径（OMP 工作目录）"))
+            .child(self.repo_dir_input.clone())
+            .child(auto_row)
+            .child(resume_row)
+            .child(
+                div()
+                    .px(px(2.))
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("omp: {}", self.omp_program)),
+            )
+            .when(self.dispatch_error.is_some(), |element| {
+                element.child(
+                    div()
+                        .px(px(2.))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(self.dispatch_error.clone().unwrap_or_default()),
+                )
+            });
+
+        // Issue list.
+        let list_content: Div = if visible.is_empty() {
+            let message = if self.loading {
+                "正在拉取 issues…"
+            } else if self.issues.is_empty() {
+                "没有可用 issue（PR 已过滤）。检查仓库名后点击刷新。"
+            } else {
+                "当前筛选没有匹配的 issue。"
+            };
+            div()
+                .px(px(16.))
+                .py(px(22.))
+                .text_size(px(12.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(message)
+        } else {
+            div().flex().flex_col().pb(px(6.)).children(
+                visible.into_iter().map(|issue| {
+                    let issue_id = issue.id;
+                    let selected = self.selected_id == Some(issue_id);
+                    let author = issue
+                        .user
+                        .as_ref()
+                        .map(|user| user.login.as_str())
+                        .unwrap_or("unknown");
+                    let run_status = self
+                        .runs
+                        .get(&(self.repo.clone(), issue.number))
+                        .map(|entry| entry.status);
+                    let (run_label, run_color) = run_status
+                        .map(run_status_style)
+                        .unwrap_or(("", theme::TEXT_DIM));
+
+                    div()
+                        .id(("issue-row", issue.number))
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(9.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .cursor_pointer()
+                        .when(selected, |element| element.bg(rgb(theme::SELECTION)))
+                        .when(!selected, |element| {
+                            element.hover(|style| style.bg(rgb(theme::HOVER)))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.select_issue(issue_id, cx)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(state_dot(&issue.state))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(11.))
+                                        .text_color(if selected {
+                                            rgb(theme::ACCENT)
+                                        } else {
+                                            rgb(theme::TEXT_DIM)
+                                        })
+                                        .child(format!("#{}", issue.number)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_size(px(13.))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(issue.title.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(16.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("@{author}"))
+                                .child("·")
+                                .child(short_date(&issue.updated_at))
+                                .when(issue.comments > 0, |element| {
+                                    element.child(format!("· {} 评", issue.comments))
+                                })
+                                .children(issue.labels.iter().take(3).map(|label| {
+                                    let color =
+                                        parse_hex_color(label.color.as_deref().unwrap_or(""));
+                                    div().size(px(6.)).rounded_full().bg(rgb(color))
+                                }))
+                                .when(run_status.is_some(), |element| {
+                                    element.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(run_color))
+                                            .child(run_label),
+                                    )
+                                }),
+                        )
+                }),
+            )
+        };
+
+        let list_header = div()
+            .flex_none()
+            .px(px(14.))
+            .pt(px(12.))
+            .pb(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("ISSUES"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(count_text),
+            );
+
+        let list = div()
+            .id("issue-list")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.list_scroll)
+            .scrollbar_width(px(8.))
+            .child(list_content);
+
+        let load_more_footer = div()
+            .flex_none()
+            .p(px(10.))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .child(
+                div()
+                    .id("load-more-button")
+                    .w_full()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme::BORDER))
+                    .bg(rgb(theme::POPUP))
+                    .text_size(px(12.))
+                    .text_color(if self.loading_more {
+                        rgb(theme::TEXT_DIM)
+                    } else {
+                        rgb(theme::ACCENT)
+                    })
+                    .when(!self.loading_more, |element| {
+                        element.cursor_pointer().hover(|style| style.bg(rgb(theme::HOVER)))
+                    })
+                    .child(if self.loading_more {
+                        "加载中…"
+                    } else {
+                        "加载更多"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.load_more(cx))),
+            );
+
+        div()
+            .w(px(330.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::CARD))
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .child(header)
+            .child(controls)
+            .child(
+                div()
+                    .h(px(1.))
+                    .flex_none()
+                    .mx(px(14.))
+                    .bg(rgb(theme::BORDER_SOFT)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .flex()
+                    .flex_col()
+                    .child(list_header)
+                    .child(list)
+                    .when(self.has_more || self.loading_more, |element| {
+                        element.child(load_more_footer)
+                    }),
+            )
+    }
+}

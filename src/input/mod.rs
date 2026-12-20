@@ -2,20 +2,30 @@
 //!
 //! Adapted from the official GPUI `examples/input.rs` (Apache-2.0, Zed Industries),
 //! trimmed to a compact single-line field with IME, selection and clipboard support.
+//!
+//! Module layout:
+//! - `mod.rs`: `TextInput` state/editing, key bindings, context menu, render
+//! - `element.rs`: custom GPUI element that paints text, selection and caret
+//! - `blink.rs`: caret blink timing state machine
+
+mod blink;
+mod element;
+#[cfg(test)]
+mod tests;
 
 use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
-    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
-    Pixels, Point, ShapedLine, SharedString, Stateful, Style, TextRun, UTF16Selection,
-    UnderlineStyle, Window, actions, anchored, deferred, div, fill, point, prelude::*, px,
-    relative, rgb, rgba, size,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, EntityInputHandler,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, SharedString, Stateful, UTF16Selection, Window, actions, anchored, deferred,
+    div, point, prelude::*, px, rgb,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use self::blink::{BLINK_ACTIVE_TICK_MS, BLINK_IDLE_POLL_MS, BlinkClock};
+use self::element::TextElement;
 use crate::theme;
 
 actions!(
@@ -37,51 +47,8 @@ actions!(
     ]
 );
 
-const BLINK_INTERVAL_MS: u64 = 530;
-const BLINK_ACTIVE_TICK_MS: u64 = 50;
-const BLINK_IDLE_POLL_MS: u64 = 180;
-
 fn sanitize_pasted_text(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
-}
-
-/// Pure caret-blink state machine: toggles visibility every
-/// `BLINK_INTERVAL_MS` while active and restarts the phase whenever the
-/// input's epoch changes (typing, caret move, click).
-#[derive(Default)]
-struct BlinkClock {
-    elapsed_ms: u64,
-    last_epoch: u64,
-    was_active: bool,
-}
-
-impl BlinkClock {
-    /// Returns `Some(new_visible)` when visibility should flip.
-    fn tick(&mut self, active: bool, epoch: u64, visible: bool, tick_ms: u64) -> Option<bool> {
-        if !active {
-            self.elapsed_ms = 0;
-            self.last_epoch = epoch;
-            self.was_active = false;
-            return (!visible).then_some(true);
-        }
-        if !self.was_active {
-            self.was_active = true;
-            self.elapsed_ms = 0;
-            self.last_epoch = epoch;
-            return (!visible).then_some(true);
-        }
-        if epoch != self.last_epoch {
-            self.last_epoch = epoch;
-            self.elapsed_ms = 0;
-            return (!visible).then_some(true);
-        }
-        self.elapsed_ms += tick_ms;
-        if self.elapsed_ms >= BLINK_INTERVAL_MS {
-            self.elapsed_ms = 0;
-            return Some(!visible);
-        }
-        None
-    }
 }
 
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -114,7 +81,7 @@ pub struct TextInput {
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
-    last_layout: Option<ShapedLine>,
+    last_layout: Option<gpui::ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     /// Render every character as a bullet while editing the real content.
@@ -757,192 +724,6 @@ impl EntityInputHandler for TextInput {
     }
 }
 
-struct TextElement {
-    input: Entity<TextInput>,
-}
-
-struct PrepaintState {
-    line: Option<ShapedLine>,
-    cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
-}
-
-impl Element for TextElement {
-    type RequestLayoutState = ();
-    type PrepaintState = PrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
-        let content = input.content.clone();
-        let selected_range = input.selected_range.clone();
-        let cursor = input.cursor_offset();
-        let style = window.text_style();
-        let masked_text = input.display_text();
-
-        let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), rgb(theme::TEXT_DIM).into())
-        } else {
-            (masked_text, style.color)
-        };
-
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = if let Some(marked_range) = input.marked_range.as_ref() {
-            let start = input.display_byte(marked_range.start);
-            let end = input.display_byte(marked_range.end);
-            vec![
-                TextRun {
-                    len: start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: end - start,
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.0),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect()
-        } else {
-            vec![run]
-        };
-
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-
-        let cursor_pos = line.x_for_index(input.display_byte(cursor));
-        let (selection, cursor) = if selected_range.is_empty() {
-            (
-                None,
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
-                        size(px(1.5), bounds.bottom() - bounds.top()),
-                    ),
-                    rgb(theme::ACCENT),
-                )),
-            )
-        } else {
-            (
-                Some(fill(
-                    Bounds::from_corners(
-                        point(
-                            bounds.left()
-                                + line.x_for_index(input.display_byte(selected_range.start)),
-                            bounds.top(),
-                        ),
-                        point(
-                            bounds.left()
-                                + line.x_for_index(input.display_byte(selected_range.end)),
-                            bounds.bottom(),
-                        ),
-                    ),
-                    rgba(theme::INPUT_SELECTION),
-                )),
-                None,
-            )
-        };
-        PrepaintState {
-            line: Some(line),
-            cursor,
-            selection,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _id: Option<&GlobalElementId>,
-        _inspector_id: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let (focus_handle, blink_visible) = {
-            let input = self.input.read(cx);
-            (input.focus_handle.clone(), input.cursor_blink_visible)
-        };
-        window.handle_input(
-            &focus_handle,
-            ElementInputHandler::new(bounds, self.input.clone()),
-            cx,
-        );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
-        let line = prepaint.line.take().unwrap();
-        line.paint(
-            bounds.origin,
-            window.line_height(),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        )
-        .unwrap();
-
-        if focus_handle.is_focused(window)
-            && window.is_window_active()
-            && blink_visible
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
-
-        self.input.update(cx, |input, _cx| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
-    }
-}
-
 fn menu_item(
     id: &'static str,
     label: &'static str,
@@ -1108,79 +889,6 @@ impl Render for TextInput {
                 .overflow_hidden()
                 .child(TextElement { input: cx.entity() }),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paste_sanitizes_newlines() {
-        assert_eq!(sanitize_pasted_text("a\r\nb\nc"), "a  b c");
-        assert_eq!(sanitize_pasted_text("plain"), "plain");
-    }
-
-    #[test]
-    fn blink_clock_toggles_and_resets_on_activity() {
-        let mut clock = BlinkClock::default();
-        let mut visible = true;
-        // First tick activates without toggling.
-        assert_eq!(clock.tick(true, 0, visible, 0), None);
-        for _ in 0..10 {
-            assert_eq!(clock.tick(true, 0, visible, 50), None);
-        }
-        assert_eq!(clock.tick(true, 0, visible, 50), Some(false));
-        visible = false;
-        for _ in 0..10 {
-            assert_eq!(clock.tick(true, 0, visible, 50), None);
-        }
-        assert_eq!(clock.tick(true, 0, visible, 50), Some(true));
-        visible = true;
-
-        // Caret activity (new epoch) restarts the blink interval.
-        for _ in 0..8 {
-            assert_eq!(clock.tick(true, 0, visible, 50), None);
-        }
-        assert_eq!(clock.tick(true, 1, visible, 0), None);
-        for _ in 0..10 {
-            assert_eq!(clock.tick(true, 1, visible, 50), None);
-        }
-        assert_eq!(clock.tick(true, 1, visible, 50), Some(false));
-    }
-
-    #[test]
-    fn blink_clock_restores_caret_when_inactive() {
-        let mut clock = BlinkClock::default();
-        assert_eq!(clock.tick(false, 0, false, 0), Some(true));
-        assert_eq!(clock.tick(false, 0, true, 0), None);
-    }
-
-    #[test]
-    fn ctrl_shortcuts_are_registered() {
-        let bindings = key_bindings();
-        let has_ctrl = |key: &str| {
-            bindings.iter().any(|binding| {
-                binding.keystrokes().first().is_some_and(|keystroke| {
-                    let inner = keystroke.inner();
-                    inner.key == key
-                        && inner.modifiers.control
-                        && !inner.modifiers.platform
-                        && !inner.modifiers.alt
-                        && !inner.modifiers.shift
-                })
-            })
-        };
-        assert!(has_ctrl("v"), "ctrl-v paste binding missing");
-        assert!(has_ctrl("c"), "ctrl-c copy binding missing");
-        assert!(has_ctrl("x"), "ctrl-x cut binding missing");
-        assert!(has_ctrl("a"), "ctrl-a select-all binding missing");
-        assert!(bindings.iter().any(|binding| {
-            binding
-                .keystrokes()
-                .first()
-                .is_some_and(|keystroke| keystroke.inner().key == "escape")
-        }));
     }
 }
 

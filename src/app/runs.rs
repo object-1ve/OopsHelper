@@ -1,0 +1,473 @@
+//! omp run queue: dispatch, auto-dispatch/resume, polling, stop, pause and
+//! graceful shutdown.
+
+use std::time::{Duration, Instant};
+
+use gpui::{Context, Window};
+
+use super::persistence::artifact_paths;
+use super::{OopsHelper, RunEntry};
+use crate::github::Issue;
+use crate::omp::{self, RunControl, RunStatus};
+
+impl OopsHelper {
+    /// Called from `on_window_should_close` / titlebar close. Returns true when
+    /// the window may close right away; otherwise starts pausing active omp
+    /// sessions and returns false until shutdown finishes.
+    pub fn request_should_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.allow_close {
+            return true;
+        }
+        if self.shutting_down {
+            return false;
+        }
+        let has_active = self
+            .runs
+            .values()
+            .any(|entry| entry.status.is_active())
+            || !self.queue.is_empty();
+        if !has_active {
+            self.allow_close = true;
+            self.persist_runs(true);
+            return true;
+        }
+        self.begin_shutdown(cx);
+        false
+    }
+
+    pub(super) fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_should_close(cx) {
+            window.remove_window();
+        }
+    }
+
+    pub(super) fn toggle_auto_dispatch(&mut self, cx: &mut Context<Self>) {
+        self.auto_dispatch = !self.auto_dispatch;
+        if self.auto_dispatch {
+            self.auto_dispatch_pending(cx);
+        } else {
+            self.dispatch_error = None;
+        }
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_auto_resume(&mut self, cx: &mut Context<Self>) {
+        self.auto_resume = !self.auto_resume;
+        if self.auto_resume {
+            self.queue_paused_runs(cx);
+        }
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    /// Queue every paused run for automatic continuation (config: auto_resume).
+    pub(super) fn queue_paused_runs(&mut self, cx: &mut Context<Self>) {
+        if self.shutting_down {
+            return;
+        }
+        let mut keys: Vec<(String, u64)> = self
+            .runs
+            .iter()
+            .filter(|(_, entry)| entry.status == RunStatus::Paused)
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.sort();
+        let mut added = 0usize;
+        for key in keys {
+            let Some(entry) = self.runs.get_mut(&key) else {
+                continue;
+            };
+            if entry.status != RunStatus::Paused {
+                continue;
+            }
+            if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
+                continue;
+            }
+            entry.status = RunStatus::Queued;
+            entry.finished_at = None;
+            entry.exit_code = None;
+            if !entry.output.is_empty() {
+                entry.output.push('\n');
+            }
+            entry.output.push_str("[继续] 自动继续已暂停的 omp 会话");
+            self.queue.push_back(key);
+            added += 1;
+        }
+        if added > 0 {
+            self.dispatch_error = None;
+            self.persist_runs(true);
+            self.pump_queue(cx);
+        }
+    }
+
+    pub(super) fn resume_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(entry) = self.runs.get_mut(&key) else {
+            return;
+        };
+        if entry.status != RunStatus::Paused {
+            return;
+        }
+        if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
+            let message = format!("本地仓库路径无效：{}", entry.repo_dir.display());
+            self.dispatch_error = Some(message);
+            cx.notify();
+            return;
+        }
+        entry.status = RunStatus::Queued;
+        entry.finished_at = None;
+        entry.exit_code = None;
+        if !entry.output.is_empty() {
+            entry.output.push('\n');
+        }
+        entry.output.push_str("[继续] 手动继续 omp 会话");
+        self.queue.push_back(key);
+        self.dispatch_error = None;
+        self.persist_runs(true);
+        self.pump_queue(cx);
+        cx.notify();
+    }
+
+    /// Enqueue every currently loaded open issue that has no run yet (auto-dispatch mode).
+    pub(super) fn auto_dispatch_pending(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_dispatch || self.shutting_down {
+            return;
+        }
+        let repo_dir = match self.current_repo_dir(cx) {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.dispatch_error = Some(format!("自动派发已暂停：{message}"));
+                return;
+            }
+        };
+        let repo = self.repo.clone();
+        let candidates: Vec<Issue> = self
+            .issues
+            .iter()
+            .filter(|issue| issue.state == "open")
+            .cloned()
+            .collect();
+        let mut added = 0usize;
+        for issue in candidates {
+            let key = (repo.clone(), issue.number);
+            if self.runs.contains_key(&key) {
+                continue;
+            }
+            self.runs
+                .insert(key.clone(), RunEntry::queued(issue, repo_dir.clone()));
+            self.queue.push_back(key);
+            added += 1;
+        }
+        if added > 0 {
+            self.dispatch_error = None;
+            self.persist_runs(true);
+            self.pump_queue(cx);
+        }
+    }
+
+    pub(super) fn dispatch_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+        let Some(issue) = self
+            .issues
+            .iter()
+            .find(|issue| issue.number == number)
+            .cloned()
+        else {
+            return;
+        };
+        let key = (self.repo.clone(), number);
+        match self.runs.get(&key).map(|entry| entry.status) {
+            Some(RunStatus::Paused) => {
+                self.resume_issue(number, cx);
+                return;
+            }
+            Some(status) if status.is_active() => return,
+            _ => {}
+        }
+        let repo_dir = match self.current_repo_dir(cx) {
+            Ok(dir) => dir,
+            Err(message) => {
+                self.dispatch_error = Some(message);
+                cx.notify();
+                return;
+            }
+        };
+        self.dispatch_error = None;
+        self.runs.insert(key.clone(), RunEntry::queued(issue, repo_dir));
+        self.queue.push_back(key);
+        self.save_config(cx);
+        self.persist_runs(true);
+        self.pump_queue(cx);
+        cx.notify();
+    }
+
+    fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        if self.active_run.is_some() || self.shutting_down {
+            return;
+        }
+        let program = self.omp_program.clone();
+        while let Some(key) = self.queue.pop_front() {
+            let prepared = {
+                let Some(entry) = self.runs.get_mut(&key) else {
+                    continue;
+                };
+                if entry.status != RunStatus::Queued {
+                    continue;
+                }
+                let (repo, number) = (key.0.clone(), key.1);
+                let issue = entry.issue.clone();
+                let repo_dir = entry.repo_dir.clone();
+                let resume = entry.started_at.is_some();
+                let session_id = entry
+                    .session_id
+                    .get_or_insert_with(omp::new_session_id)
+                    .clone();
+                let (prompt_path, log_path) = artifact_paths(&repo, number);
+                let prompt = if resume {
+                    omp::build_resume_prompt(&repo, &issue)
+                } else {
+                    omp::build_prompt(&repo, &issue)
+                };
+
+                if let Some(parent) = prompt_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Some(parent) = log_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Err(err) = std::fs::write(&prompt_path, &prompt) {
+                    entry.status = RunStatus::Failed;
+                    entry.output = format!("写入提示词文件失败：{err}");
+                    entry.finished_at = Some(omp::hms_now());
+                    continue;
+                }
+
+                let prior_output = resume.then(|| entry.output.clone());
+                match omp::spawn_run(
+                    &program,
+                    &repo_dir,
+                    &session_id,
+                    &prompt,
+                    Some(&log_path),
+                    resume,
+                    prior_output.as_deref(),
+                ) {
+                    Ok(control) => {
+                        entry.status = RunStatus::Running;
+                        if !resume {
+                            entry.started_at = Some(omp::hms_now());
+                        }
+                        entry.exit_code = None;
+                        entry.log_path = Some(log_path);
+                        entry.control = Some(control.clone());
+                        Some(control)
+                    }
+                    Err(err) => {
+                        entry.status = RunStatus::Failed;
+                        entry.output = err;
+                        entry.finished_at = Some(omp::hms_now());
+                        entry.control = None;
+                        None
+                    }
+                }
+            };
+
+            if let Some(control) = prepared {
+                self.active_run = Some(key.clone());
+                self.spawn_poll_task(key, control, cx);
+                self.persist_runs(true);
+                cx.notify();
+                return;
+            }
+        }
+        self.persist_runs(false);
+    }
+
+    fn spawn_poll_task(
+        &mut self,
+        key: (String, u64),
+        control: RunControl,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let snapshot = control.snapshot();
+                let finished = !snapshot.status.is_active();
+                let updated = this.update(cx, |this, cx| {
+                    let shutting_down = this.shutting_down;
+                    let mut changed = false;
+                    if let Some(entry) = this.runs.get_mut(&key) {
+                        let previous_status = entry.status;
+                        let mut next_status = snapshot.status;
+                        if shutting_down
+                            && snapshot.status == RunStatus::Stopped
+                            && previous_status == RunStatus::Running
+                        {
+                            next_status = RunStatus::Paused;
+                        }
+                        if entry.status != next_status {
+                            entry.status = next_status;
+                            changed = true;
+                        }
+                        if entry.output != snapshot.output {
+                            entry.output = snapshot.output.clone();
+                            changed = true;
+                        }
+                        if !snapshot.final_answer.is_empty()
+                            && entry.final_answer != snapshot.final_answer
+                        {
+                            entry.final_answer = snapshot.final_answer.clone();
+                            changed = true;
+                        }
+                        if entry.exit_code != snapshot.exit_code {
+                            entry.exit_code = snapshot.exit_code;
+                            changed = true;
+                        }
+                        if let Some(finished_at) = snapshot.finished_at.clone() {
+                            if entry.finished_at.as_deref() != Some(finished_at.as_str()) {
+                                entry.finished_at = Some(finished_at);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if finished {
+                        this.active_run = None;
+                        if shutting_down {
+                            this.persist_runs(true);
+                        } else {
+                            this.persist_runs(true);
+                            this.pump_queue(cx);
+                        }
+                    } else if changed {
+                        this.persist_runs(false);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || finished {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn stop_run(&mut self, number: u64, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number);
+        let Some(status) = self.runs.get(&key).map(|entry| entry.status) else {
+            return;
+        };
+        match status {
+            RunStatus::Queued => {
+                if let Some(entry) = self.runs.get_mut(&key) {
+                    entry.status = RunStatus::Stopped;
+                    entry.finished_at = Some(omp::hms_now());
+                }
+                self.queue.retain(|queued| queued != &key);
+                self.persist_runs(true);
+                cx.notify();
+            }
+            RunStatus::Running => {
+                if let Some(control) = self.runs.get(&key).and_then(|entry| entry.control.clone()) {
+                    control.cancel();
+                }
+                self.persist_runs(true);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Pause every active omp RPC session (abort + keep session on disk) before
+    /// the window closes. Queued runs become paused immediately; running runs
+    /// turn paused once omp acknowledges the abort and exits.
+    pub(super) fn begin_shutdown(&mut self, cx: &mut Context<Self>) {
+        if self.allow_close {
+            return;
+        }
+        if self.shutting_down {
+            return;
+        }
+        self.shutting_down = true;
+
+        let queued_keys: Vec<(String, u64)> = self.queue.drain(..).collect();
+        for key in queued_keys {
+            if let Some(entry) = self.runs.get_mut(&key) {
+                if entry.status == RunStatus::Queued {
+                    entry.status = RunStatus::Paused;
+                    entry.finished_at = Some(omp::hms_now());
+                }
+            }
+        }
+
+        let mut any_active = false;
+        for entry in self.runs.values_mut() {
+            match entry.status {
+                RunStatus::Running => {
+                    any_active = true;
+                    if let Some(control) = entry.control.clone() {
+                        control.pause();
+                    }
+                }
+                RunStatus::Queued => {
+                    entry.status = RunStatus::Paused;
+                    entry.finished_at = Some(omp::hms_now());
+                    any_active = true;
+                }
+                _ => {}
+            }
+        }
+        self.persist_runs(true);
+        cx.notify();
+
+        if !any_active {
+            self.allow_close = true;
+            self.persist_runs(true);
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let result = this.update(cx, |this, _| {
+                    let active = this.runs.values().any(|entry| entry.status.is_active());
+                    if !active || started.elapsed() >= Duration::from_millis(3200) {
+                        for entry in this.runs.values_mut() {
+                            if entry.status.is_active() {
+                                if let Some(control) = entry.control.clone() {
+                                    control.cancel();
+                                }
+                                entry.status = RunStatus::Paused;
+                                if entry.finished_at.is_none() {
+                                    entry.finished_at = Some(omp::hms_now());
+                                }
+                            }
+                        }
+                        this.active_run = None;
+                        this.queue.clear();
+                        this.allow_close = true;
+                        this.persist_runs(true);
+                        return Some(this.window_handle);
+                    }
+                    None
+                });
+                match result {
+                    Ok(Some(handle)) => {
+                        if let Some(handle) = handle {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                        }
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(_) => break,
+                }
+            }
+        })
+        .detach();
+    }
+}

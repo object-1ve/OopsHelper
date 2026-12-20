@@ -1,0 +1,692 @@
+//! Issue detail view and the omp run card (including publish controls).
+
+use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
+
+use super::widgets::{
+    parse_hex_color, readable_label_color, run_status_style, short_date, short_hash, state_badge,
+    tail_lines,
+};
+use super::{OopsHelper, PublishAction};
+use crate::github::Issue;
+use crate::omp::RunStatus;
+use crate::theme;
+
+impl OopsHelper {
+    pub(super) fn render_run_card(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
+        let key = (self.repo.clone(), issue.number);
+        let run = self.runs.get(&key);
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(rgb(theme::CARD))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT));
+
+        let status_info = run.map(|entry| run_status_style(entry.status));
+        let exit_info = run.and_then(|entry| entry.exit_code);
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("OMP 自动修复"),
+                    )
+                    .when(status_info.is_some(), |element| {
+                        let (label, color) = status_info.unwrap_or(("", theme::TEXT_MUTED));
+                        element.child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(rgba((color << 8) | 0x1F))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(color))
+                                .child(label),
+                        )
+                    }),
+            )
+            .when(exit_info.is_some(), |element| {
+                let code = exit_info.unwrap_or(0);
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(if code == 0 {
+                            theme::OPEN
+                        } else {
+                            theme::ERROR
+                        }))
+                        .child(format!("退出码 {code}")),
+                )
+            });
+        card = card.child(header);
+
+        if let Some(entry) = run {
+            let mut parts = vec![format!("分支 oopshelper/issue-{}", issue.number)];
+            if entry.status == RunStatus::Queued {
+                parts.push("排队等待本地 omp".to_string());
+            } else {
+                if let Some(started) = &entry.started_at {
+                    parts.push(format!("开始 {started}"));
+                }
+                if let Some(finished) = &entry.finished_at {
+                    parts.push(format!("结束 {finished}"));
+                }
+            }
+            card = card.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(parts.join(" · ")),
+            );
+
+            if entry.status == RunStatus::Paused {
+                let issue_number = issue.number;
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::PAUSED))
+                                .child("omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。"),
+                        )
+                        .child(
+                            div()
+                                .id(("resume-run-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::ACCENT_FILL))
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ON_ACCENT))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                                .child("继续修复")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.resume_issue(issue_number, cx)
+                                })),
+                        ),
+                );
+            }
+
+            let lines = tail_lines(&entry.output, 12);
+            if lines.is_empty() {
+                let placeholder = match entry.status {
+                    RunStatus::Queued => "等待队列执行…",
+                    RunStatus::Paused => "omp 会话已暂停，点击「继续修复」恢复同一会话。",
+                    _ => "等待 omp RPC 输出…",
+                };
+                card = card.child(
+                    div()
+                        .w_full()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::FRAME))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .text_size(px(11.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(placeholder),
+                );
+            } else {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme::FRAME))
+                        .border_1()
+                        .border_color(rgb(theme::BORDER_SOFT))
+                        .font_family("Consolas")
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::TEXT))
+                        .children(lines.into_iter().map(|line| div().w_full().child(line))),
+                );
+            }
+            if let Some(log_path) = &entry.log_path {
+                card = card.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(format!("完整日志：{}", log_path.to_string_lossy())),
+                );
+            }
+
+            let publishable = entry.status == RunStatus::Done
+                || entry.comment_url.is_some()
+                || entry.closed_at.is_some();
+            if publishable {
+                let issue_number = issue.number;
+                let confirm = self
+                    .publish_confirm
+                    .as_ref()
+                    .filter(|confirm| confirm.repo == key.0 && confirm.number == issue_number)
+                    .map(|confirm| confirm.action);
+                let published = entry.comment_url.is_some();
+
+                card = card.child(
+                    div()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(rgb(theme::BORDER_SOFT))
+                        .my(px(2.)),
+                );
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("发布到 GitHub"),
+                        )
+                        .when(published, |element| {
+                            element.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::OPEN))
+                                    .child("已回复 Issue"),
+                            )
+                        })
+                        .when(entry.publishing, |element| {
+                            element.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child("发布中…"),
+                            )
+                        }),
+                );
+
+                if !published {
+                    card = card.child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(format!(
+                                "发布时会把分支 oopshelper/issue-{issue_number} 合并到主分支并推送，创建并推送下一个 v* 标签（触发仓库的打包 Action），然后回复本 issue（附带 commit hash 与标签）。",
+                            )),
+                    );
+
+                    let summary = entry.final_answer.trim();
+                    let preview_lines: Vec<String> = if summary.is_empty() {
+                        vec!["（omp 未返回文本总结，发布时将使用默认说明）".to_string()]
+                    } else {
+                        summary
+                            .lines()
+                            .take(8)
+                            .map(|line| {
+                                if line.chars().count() > 200 {
+                                    let mut clipped: String = line.chars().take(200).collect();
+                                    clipped.push('…');
+                                    clipped
+                                } else {
+                                    line.to_string()
+                                }
+                            })
+                            .collect()
+                    };
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::FRAME))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SOFT))
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child("回复内容预览（发布时自动补全 commit / tag）"),
+                            )
+                            .children(preview_lines.into_iter().map(|line| div().child(line))),
+                    );
+
+                    if !entry.publishing {
+                        let publish_button = div()
+                            .id(("publish-button", issue_number))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::ACCENT_FILL))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ON_ACCENT))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
+                            .child("发布")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.begin_publish(issue_number, false, cx)
+                            }));
+                        let publish_close_button = div()
+                            .id(("publish-close-button", issue_number))
+                            .px(px(10.))
+                            .py(px(5.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme::ACCENT_FILL))
+                            .bg(rgb(theme::CARD))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::ACCENT))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(rgb(theme::HOVER)))
+                            .child("发布并关闭 Issue")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.begin_publish(issue_number, true, cx)
+                            }));
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(publish_button)
+                                .child(publish_close_button),
+                        );
+                    }
+
+                    if let Some(PublishAction::Publish { close }) = confirm {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::POPUP))
+                                .border_1()
+                                .border_color(rgb(theme::ACCENT_FILL))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(format!(
+                                            "确认发布 issue #{issue_number}？将合并 oopshelper/issue-{issue_number} 到主分支、推送并创建 v* 标签（触发打包 Action）、回复本 issue{}。",
+                                            if close { "，并关闭 issue" } else { "" }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("confirm-publish-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(theme::ACCENT_FILL))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ON_ACCENT))
+                                                .cursor_pointer()
+                                                .hover(|style| {
+                                                    style.bg(rgb(theme::ACCENT_FILL_HOVER))
+                                                })
+                                                .child("确认发布")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_publish(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cancel-publish-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(theme::BORDER))
+                                                .bg(rgb(theme::CARD))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                                .child("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_publish_confirm(cx)
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                } else {
+                    let mut info_parts = Vec::new();
+                    if let Some(base) = &entry.publish_base {
+                        info_parts.push(format!("已合并到 {base}"));
+                    }
+                    if let Some(commit) = &entry.publish_commit {
+                        info_parts.push(format!("提交 {}", short_hash(commit)));
+                    }
+                    if let Some(tag) = &entry.publish_tag {
+                        info_parts.push(format!("标签 {tag}"));
+                    }
+                    if let Some(time) = &entry.commented_at {
+                        info_parts.push(format!("回复于 {time}"));
+                    }
+                    if !info_parts.is_empty() {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(info_parts.join(" · ")),
+                        );
+                    }
+                    if let Some(url) = &entry.comment_url {
+                        let url = url.clone();
+                        card = card.child(
+                            div()
+                                .id(("view-comment-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .bg(rgb(theme::CARD))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .cursor_pointer()
+                                .hover(|style| {
+                                    style
+                                        .bg(rgb(theme::HOVER))
+                                        .text_color(rgb(theme::ACCENT))
+                                })
+                                .child("查看回复 ↗")
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                        );
+                    }
+                    if let Some(closed_at) = &entry.closed_at {
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::CLOSED))
+                                .child(format!("Issue 已关闭 · {closed_at}")),
+                        );
+                    } else if !entry.publishing {
+                        card = card.child(
+                            div()
+                                .id(("close-issue-button", issue_number))
+                                .flex_none()
+                                .px(px(10.))
+                                .py(px(5.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER))
+                                .bg(rgb(theme::CARD))
+                                .text_size(px(12.))
+                                .text_color(rgb(theme::CLOSED))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .child("关闭 Issue")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.begin_close_issue(issue_number, cx)
+                                })),
+                        );
+                    }
+                    if confirm == Some(PublishAction::CloseOnly) {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::POPUP))
+                                .border_1()
+                                .border_color(rgb(theme::CLOSED))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgb(theme::TEXT))
+                                        .child(format!("确认关闭 issue #{issue_number}？")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .id("confirm-close-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .bg(rgb(theme::CLOSED))
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme::ON_ACCENT))
+                                                .cursor_pointer()
+                                                .child("确认关闭")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_publish(cx)
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cancel-close-button")
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgb(theme::BORDER))
+                                                .bg(rgb(theme::CARD))
+                                                .text_size(px(12.))
+                                                .text_color(rgb(theme::TEXT_MUTED))
+                                                .cursor_pointer()
+                                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                                .child("取消")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_publish_confirm(cx)
+                                                })),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+
+                if let Some(error) = &entry.publish_error {
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::ERROR))
+                            .child(error.clone()),
+                    );
+                }
+            }
+        } else {
+            if let Some(error) = &self.dispatch_error {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(error.clone()),
+                );
+            }
+            let repo_dir_text = self.repo_dir_input.read(cx).content().trim().to_string();
+            let hint = if repo_dir_text.is_empty() {
+                "尚未配置本地仓库。请在左侧填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
+                    .to_string()
+            } else {
+                format!(
+                    "尚未派发。点击右上角「交给 omp 修复」后，omp 会在本地仓库创建并切换分支 oopshelper/issue-{} 进行修复（不会执行 git push）。",
+                    issue.number
+                )
+            };
+            card = card.child(
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(hint),
+            );
+        }
+
+        card
+    }
+
+    pub(super) fn render_detail(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
+        let author = issue
+            .user
+            .as_ref()
+            .map(|user| user.login.as_str())
+            .unwrap_or("unknown");
+
+        let meta_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(10.))
+            .text_size(px(12.))
+            .text_color(rgb(theme::TEXT_MUTED))
+            .child(state_badge(&issue.state))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::TEXT))
+                    .child(format!("@{author}")),
+            )
+            .child(format!("创建于 {}", short_date(&issue.created_at)))
+            .child(format!("更新于 {}", short_date(&issue.updated_at)))
+            .child(format!("{} 条评论", issue.comments));
+
+        let labels_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(issue.labels.iter().map(|label| {
+                let hex = parse_hex_color(label.color.as_deref().unwrap_or(""));
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(10.))
+                    .bg(rgba((hex << 8) | 0x26))
+                    .border_1()
+                    .border_color(rgba((hex << 8) | 0x66))
+                    .text_size(px(11.))
+                    .text_color(rgb(readable_label_color(hex)))
+                    .child(label.name.clone())
+            }));
+
+        let body = issue.body.as_deref().unwrap_or("").trim_end().to_string();
+        let body_card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .p(px(16.))
+            .rounded(px(8.))
+            .bg(rgb(theme::CARD))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SOFT))
+            .text_size(px(13.))
+            .line_height(px(22.))
+            .text_color(rgb(theme::TEXT))
+            .when(body.is_empty(), |element| {
+                element.child(
+                    div()
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("这个 issue 没有正文内容。"),
+                )
+            })
+            .when(!body.is_empty(), |element| {
+                element.children(body.lines().map(|line| {
+                    if line.trim().is_empty() {
+                        div().h(px(10.))
+                    } else {
+                        div().w_full().child(line.to_string())
+                    }
+                }))
+            });
+
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("detail-scroll")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .scrollbar_width(px(10.))
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(28.))
+                            .py(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .line_height(px(32.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_BRIGHT))
+                            .child(issue.title.clone()),
+                    )
+                    .child(meta_row)
+                    .when(!issue.labels.is_empty(), |element| element.child(labels_row))
+                    .child(self.render_run_card(issue, cx))
+                    .child(div().h(px(1.)).w_full().bg(rgb(theme::BORDER)).my(px(2.)))
+                    .child(body_card)
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(issue.html_url.clone()),
+                            ),
+                    ),
+            )
+    }
+}

@@ -1,0 +1,312 @@
+use super::git::{base64_encode, next_tag_from_remote_tags, parse_semver};
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+struct MockApi {
+    base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+fn spawn_api(responses: Vec<(u16, &'static str)>) -> MockApi {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    std::thread::spawn(move || {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                let lower = line.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_length];
+            reader.read_exact(&mut body_bytes).unwrap();
+            let mut full = request_line;
+            full.push_str(&String::from_utf8_lossy(&body_bytes));
+            captured.lock().unwrap().push(full);
+            let response = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    MockApi {
+        base: format!("http://{addr}"),
+        requests,
+    }
+}
+
+fn git_ok(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "oopshelper-publish-{name}-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct TestRepo {
+    root: PathBuf,
+    bare: PathBuf,
+    work: PathBuf,
+    fix_commit: String,
+}
+
+impl Drop for TestRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn setup_repo(name: &str) -> TestRepo {
+    let root = temp_dir(name);
+    let bare = root.join("remote.git");
+    let work = root.join("work");
+    std::fs::create_dir_all(&bare).unwrap();
+    git_ok(&root, &["init", "--bare", "-q", bare.to_str().unwrap()]);
+    std::fs::create_dir_all(&work).unwrap();
+    git_ok(&work, &["init", "-q", "-b", "main"]);
+    git_ok(&work, &["config", "user.name", "Test"]);
+    git_ok(&work, &["config", "user.email", "test@example.com"]);
+    std::fs::write(work.join("a.txt"), "base\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-q", "-m", "initial"]);
+    git_ok(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git_ok(&work, &["push", "-q", "-u", "origin", "main"]);
+    git_ok(&work, &["tag", "v0.2.34"]);
+    git_ok(&work, &["push", "-q", "origin", "v0.2.34"]);
+
+    git_ok(&work, &["checkout", "-q", "-b", "oopshelper/issue-7"]);
+    std::fs::write(work.join("a.txt"), "fixed\n").unwrap();
+    git_ok(&work, &["add", "."]);
+    git_ok(&work, &["commit", "-q", "-m", "[FIX] issue 7"]);
+    let fix_commit = git_ok(&work, &["rev-parse", "HEAD"]);
+    TestRepo {
+        root,
+        bare,
+        work,
+        fix_commit,
+    }
+}
+
+#[test]
+fn semver_parsing_and_next_tag_bump() {
+    assert_eq!(parse_semver("v0.2.34"), Some((0, 2, 34)));
+    assert_eq!(parse_semver("v1.2.3"), Some((1, 2, 3)));
+    assert_eq!(parse_semver("0.2.34"), None);
+    assert_eq!(parse_semver("v0.2"), None);
+    assert_eq!(parse_semver("v0.2.3.4"), None);
+    assert_eq!(parse_semver("v0.2.x"), None);
+
+    let sample = "\
+abc\trefs/tags/v0.2.9
+def\trefs/tags/v0.2.34
+def\trefs/tags/v0.2.34^{}
+xyz\trefs/tags/not-a-tag
+";
+    assert_eq!(next_tag_from_remote_tags(sample), "v0.2.35");
+    assert_eq!(next_tag_from_remote_tags(""), "v0.1.0");
+}
+
+#[test]
+fn base64_encodes_credentials() {
+    assert_eq!(
+        base64_encode(b"x-access-token:tok"),
+        "eC1hY2Nlc3MtdG9rZW46dG9r"
+    );
+    assert_eq!(base64_encode(b"a"), "YQ==");
+    assert_eq!(base64_encode(b"ab"), "YWI=");
+}
+
+#[test]
+fn comment_includes_commit_hash_tag_and_summary() {
+    let commit = "cda6d61f13a9ea4416c97ec705d048403f2b7558";
+    let comment = build_comment("o/r", 42, "main", commit, "v0.2.35", "修复了问题");
+    assert!(comment.contains("`cda6d61`"), "{comment}");
+    assert!(comment.contains(commit), "{comment}");
+    assert!(comment.contains("`v0.2.35`"), "{comment}");
+    assert!(comment.contains("`main`"), "{comment}");
+    assert!(comment.contains("`oopshelper/issue-42`"), "{comment}");
+    assert!(comment.contains("修复了问题"), "{comment}");
+
+    let empty = build_comment("o/r", 42, "main", commit, "v0.1.0", "  ");
+    assert!(empty.contains("未返回文本总结"), "{empty}");
+}
+
+#[test]
+fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
+    let repo = setup_repo("e2e");
+    let api = spawn_api(vec![
+        (
+            201,
+            r#"{"id":77,"html_url":"https://github.com/o/r/issues/7#issuecomment-77"}"#,
+        ),
+        (200, r#"{"state":"closed"}"#),
+    ]);
+    let request = PublishRequest {
+        repo: "o/r",
+        number: 7,
+        repo_dir: &repo.work,
+        final_answer: "问题原因：x\n修改：a.txt",
+        token: "tok",
+        existing_comment_id: None,
+        close_issue: true,
+    };
+    let outcome = publish_with_api(&api.base, false, &request).expect("publish");
+    assert_eq!(outcome.base_branch, "main");
+    assert_eq!(outcome.commit_hash, repo.fix_commit);
+    assert_eq!(outcome.tag, "v0.2.35");
+    assert_eq!(outcome.comment.id, 77);
+    assert!(outcome.closed);
+
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/heads/main"]),
+        repo.fix_commit
+    );
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/tags/v0.2.35"]),
+        repo.fix_commit
+    );
+    assert_eq!(
+        git_ok(&repo.work, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    assert_eq!(git_ok(&repo.work, &["status", "--porcelain"]), "");
+
+    let requests = api.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].starts_with("POST /repos/o/r/issues/7/comments "),
+        "{}",
+        requests[0]
+    );
+    assert!(requests[0].contains(&repo.fix_commit[..7]));
+    assert!(requests[0].contains("v0.2.35"));
+    assert!(requests[0].contains("问题原因"));
+    assert!(
+        requests[1].starts_with("PATCH /repos/o/r/issues/7 "),
+        "{}",
+        requests[1]
+    );
+
+    // Retry after a partial failure: tag is reused (not bumped) and the
+    // existing comment is updated in place.
+    let api = spawn_api(vec![(
+        200,
+        r#"{"id":77,"html_url":"https://github.com/o/r/issues/7#issuecomment-77"}"#,
+    )]);
+    let retry = PublishRequest {
+        repo: "o/r",
+        number: 7,
+        repo_dir: &repo.work,
+        final_answer: "问题原因：x\n修改：a.txt",
+        token: "tok",
+        existing_comment_id: Some(77),
+        close_issue: false,
+    };
+    let outcome = publish_with_api(&api.base, false, &retry).expect("retry publish");
+    assert_eq!(outcome.tag, "v0.2.35");
+    assert_eq!(outcome.commit_hash, repo.fix_commit);
+    assert!(!outcome.closed);
+    let requests = api.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("PATCH /repos/o/r/issues/comments/77 "),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn publish_rejects_dirty_working_tree_without_touching_remote() {
+    let repo = setup_repo("dirty");
+    std::fs::write(repo.work.join("a.txt"), "uncommitted\n").unwrap();
+    let api = spawn_api(vec![]);
+    let request = PublishRequest {
+        repo: "o/r",
+        number: 7,
+        repo_dir: &repo.work,
+        final_answer: "",
+        token: "tok",
+        existing_comment_id: None,
+        close_issue: false,
+    };
+    let err = publish_with_api(&api.base, false, &request).expect_err("dirty must fail");
+    assert!(err.message.contains("未提交的修改"), "{}", err.message);
+    assert!(err.progress.tag.is_none());
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/heads/main"]),
+        git_ok(&repo.work, &["rev-parse", "refs/remotes/origin/main"])
+    );
+    assert!(git_ok(&repo.bare, &["tag", "--list", "v0.2.35"]).is_empty());
+    assert!(api.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn publish_reports_partial_progress_when_comment_fails() {
+    let repo = setup_repo("partial");
+    let api = spawn_api(vec![(
+        403,
+        r#"{"message":"Resource not accessible by integration"}"#,
+    )]);
+    let request = PublishRequest {
+        repo: "o/r",
+        number: 7,
+        repo_dir: &repo.work,
+        final_answer: "summary",
+        token: "tok",
+        existing_comment_id: None,
+        close_issue: false,
+    };
+    let err = publish_with_api(&api.base, false, &request).expect_err("comment must fail");
+    assert!(err.message.contains("回复 issue 失败"), "{}", err.message);
+    assert_eq!(
+        err.progress.commit_hash.as_deref(),
+        Some(repo.fix_commit.as_str())
+    );
+    assert_eq!(err.progress.tag.as_deref(), Some("v0.2.35"));
+    assert!(err.progress.comment.is_none());
+    // The tag was already pushed, so the remote has it for the retry.
+    assert_eq!(
+        git_ok(&repo.bare, &["rev-parse", "refs/tags/v0.2.35"]),
+        repo.fix_commit
+    );
+}

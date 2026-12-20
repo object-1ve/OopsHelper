@@ -1,0 +1,239 @@
+//! Config / runs persistence, local artifact paths and repo path validation.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use gpui::Context;
+
+use super::{OopsHelper, PersistedRun, PersistedRuns, RunEntry, SavedConfig};
+use crate::github::Issue;
+use crate::omp::RunStatus;
+
+pub(super) fn config_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("OopsHelper").join("config.json"))
+}
+
+pub(super) fn runs_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("OopsHelper").join("runs.json"))
+}
+
+pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
+    let Ok(file) = serde_json::from_str::<PersistedRuns>(text) else {
+        return Vec::new();
+    };
+    file.runs
+        .into_iter()
+        .map(|run| {
+            // A run that was active when the app died is resumable on restart.
+            let status = match run.status {
+                RunStatus::Queued | RunStatus::Running => RunStatus::Paused,
+                other => other,
+            };
+            let entry = RunEntry {
+                issue: run.issue,
+                repo_dir: PathBuf::from(run.repo_dir),
+                status,
+                session_id: run.session_id,
+                output: run.output,
+                final_answer: run.final_answer,
+                exit_code: run.exit_code,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                log_path: run.log_path.map(PathBuf::from),
+                control: None,
+                publish_base: run.publish_base,
+                publish_commit: run.publish_commit,
+                publish_tag: run.publish_tag,
+                comment_id: run.comment_id,
+                comment_url: run.comment_url,
+                commented_at: run.commented_at,
+                closed_at: run.closed_at,
+                publish_error: run.publish_error,
+                publishing: false,
+            };
+            (run.repo, run.number, entry)
+        })
+        .collect()
+}
+
+pub(super) fn load_persisted_runs() -> Vec<(String, u64, RunEntry)> {
+    let Some(path) = runs_path() else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_persisted_runs(&text)
+}
+
+pub(super) fn load_config() -> SavedConfig {
+    let Some(path) = config_path() else {
+        return SavedConfig::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn sanitize_key(text: &str) -> String {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub(super) fn data_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .map(|dir| dir.join("OopsHelper"))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub(super) fn artifact_paths(repo: &str, number: u64) -> (PathBuf, PathBuf) {
+    let base = data_dir();
+    let stem = format!("{}_issue-{number}", sanitize_key(repo));
+    (
+        base.join("prompts").join(format!("{stem}.md")),
+        base.join("logs").join(format!("{stem}.log")),
+    )
+}
+
+pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("请先在左侧填写本地仓库路径（Git 仓库根目录）".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_dir() {
+        return Err(format!("本地仓库路径不存在：{trimmed}"));
+    }
+    if !path.join(".git").exists() {
+        return Err(format!("该目录不是 Git 仓库（缺少 .git）：{trimmed}"));
+    }
+    Ok(path)
+}
+
+impl OopsHelper {
+    pub(super) fn save_config(&self, cx: &mut Context<Self>) {
+        let Some(path) = config_path() else {
+            return;
+        };
+        let local_repo_dir = self.repo_dir_input.read(cx).content().trim().to_string();
+        let config = SavedConfig {
+            repo: Some(self.repo.clone()),
+            state: Some(self.state_filter.query().to_string()),
+            local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
+            auto_dispatch: Some(self.auto_dispatch),
+            auto_resume: Some(self.auto_resume),
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&config) {
+            let _ = std::fs::write(path, text);
+        }
+    }
+
+    pub(super) fn persist_runs(&mut self, force: bool) {
+        if !force {
+            if let Some(last) = self.last_persist {
+                if last.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+            }
+        }
+        self.last_persist = Some(Instant::now());
+        let Some(path) = runs_path() else {
+            return;
+        };
+        let mut runs: Vec<PersistedRun> = self
+            .runs
+            .iter()
+            .map(|((repo, number), entry)| PersistedRun {
+                repo: repo.clone(),
+                number: *number,
+                issue: entry.issue.clone(),
+                repo_dir: entry.repo_dir.to_string_lossy().into_owned(),
+                status: entry.status,
+                session_id: entry.session_id.clone(),
+                output: entry.output.clone(),
+                final_answer: entry.final_answer.clone(),
+                exit_code: entry.exit_code,
+                started_at: entry.started_at.clone(),
+                finished_at: entry.finished_at.clone(),
+                log_path: entry
+                    .log_path
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                publish_base: entry.publish_base.clone(),
+                publish_commit: entry.publish_commit.clone(),
+                publish_tag: entry.publish_tag.clone(),
+                comment_id: entry.comment_id,
+                comment_url: entry.comment_url.clone(),
+                commented_at: entry.commented_at.clone(),
+                closed_at: entry.closed_at.clone(),
+                publish_error: entry.publish_error.clone(),
+            })
+            .collect();
+        runs.sort_by(|a, b| (&a.repo, a.number).cmp(&(&b.repo, b.number)));
+        let file = PersistedRuns { runs };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(&file) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+    }
+
+    pub(super) fn merge_persisted_issues(&mut self) {
+        let repo = self.repo.clone();
+        let persisted: Vec<Issue> = self
+            .runs
+            .iter()
+            .filter(|((run_repo, _), entry)| {
+                run_repo == &repo
+                    && matches!(
+                        entry.status,
+                        RunStatus::Paused | RunStatus::Queued | RunStatus::Running
+                    )
+            })
+            .map(|(_, entry)| entry.issue.clone())
+            .collect();
+        for issue in persisted {
+            if !self.issues.iter().any(|existing| existing.number == issue.number) {
+                self.issues.push(issue);
+            }
+        }
+        let repo = self.repo.clone();
+        self.issues.sort_by_key(|issue| {
+            match self
+                .runs
+                .get(&(repo.clone(), issue.number))
+                .map(|entry| entry.status)
+            {
+                Some(RunStatus::Paused) => 0,
+                Some(RunStatus::Queued | RunStatus::Running) => 1,
+                _ => 2,
+            }
+        });
+    }
+}
