@@ -6,11 +6,12 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId,
+    KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ShapedLine, SharedString, Stateful, Style, TextRun, UTF16Selection,
+    UnderlineStyle, Window, actions, anchored, deferred, div, fill, point, prelude::*, px,
+    relative, rgb, rgba, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -31,8 +32,13 @@ actions!(
         Paste,
         Cut,
         Copy,
+        CloseMenu,
     ]
 );
+
+fn sanitize_pasted_text(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+}
 
 pub fn key_bindings() -> Vec<KeyBinding> {
     vec![
@@ -42,10 +48,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("right", Right, None),
         KeyBinding::new("shift-left", SelectLeft, None),
         KeyBinding::new("shift-right", SelectRight, None),
+        // `ctrl-*` is the standard chord on Windows/Linux; `cmd-*` keeps macOS shortcuts.
+        KeyBinding::new("ctrl-a", SelectAll, None),
         KeyBinding::new("cmd-a", SelectAll, None),
+        KeyBinding::new("ctrl-v", Paste, None),
         KeyBinding::new("cmd-v", Paste, None),
+        KeyBinding::new("ctrl-c", Copy, None),
         KeyBinding::new("cmd-c", Copy, None),
+        KeyBinding::new("ctrl-x", Cut, None),
         KeyBinding::new("cmd-x", Cut, None),
+        KeyBinding::new("escape", CloseMenu, None),
         KeyBinding::new("home", Home, None),
         KeyBinding::new("end", End, None),
     ]
@@ -63,6 +75,8 @@ pub struct TextInput {
     is_selecting: bool,
     /// Render every character as a bullet while editing the real content.
     mask: bool,
+    /// Window position of the open right-click context menu, if any.
+    context_menu: Option<Point<Pixels>>,
 }
 
 impl TextInput {
@@ -82,6 +96,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             mask: false,
+            context_menu: None,
         }
     }
 
@@ -203,6 +218,7 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
         window.focus(&self.focus_handle, cx);
         self.is_selecting = true;
         window.request_virtual_keyboard();
@@ -230,26 +246,125 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+            self.replace_text_in_range(None, &sanitize_pasted_text(&text), window, cx);
         }
+        cx.notify();
     }
 
     fn copy(&mut self, _: &Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
         }
+        cx.notify();
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
             self.replace_text_in_range(None, "", window, cx)
         }
+        cx.notify();
+    }
+
+    fn on_right_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
+        self.is_selecting = false;
+        self.context_menu = Some(event.position);
+        cx.notify();
+    }
+
+    fn dismiss_context_menu(
+        &mut self,
+        _: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn close_context_menu(
+        &mut self,
+        _: &CloseMenu,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn context_menu_paste(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        window.focus(&self.focus_handle, cx);
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            self.replace_text_in_range(None, &sanitize_pasted_text(&text), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn context_menu_copy(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+        }
+        cx.notify();
+    }
+
+    fn context_menu_cut(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        window.focus(&self.focus_handle, cx);
+        if !self.selected_range.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                self.content[self.selected_range.clone()].to_string(),
+            ));
+            self.replace_text_in_range(None, "", window, cx);
+        }
+        cx.notify();
+    }
+
+    fn context_menu_select_all(
+        &mut self,
+        _: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        window.focus(&self.focus_handle, cx);
+        self.move_to(0, window, cx);
+        self.select_to(self.content.len(), window, cx);
+        cx.notify();
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -424,7 +539,7 @@ impl EntityInputHandler for TextInput {
     ) {
         let sanitized;
         let new_text = if new_text.contains(['\r', '\n']) {
-            sanitized = new_text.replace(['\r', '\n'], " ");
+            sanitized = sanitize_pasted_text(new_text);
             sanitized.as_str()
         } else {
             new_text
@@ -720,10 +835,120 @@ impl Element for TextElement {
     }
 }
 
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut item = div()
+        .id(id)
+        .w_full()
+        .h(px(28.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.))
+        .rounded(px(5.))
+        .text_size(px(12.));
+    if enabled {
+        item = item
+            .text_color(rgb(theme::TEXT))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(on_click);
+    } else {
+        item = item.text_color(rgb(theme::TEXT_DIM));
+    }
+    item.child(label).child(
+        div()
+            .text_size(px(10.))
+            .text_color(rgb(theme::TEXT_DIM))
+            .child(shortcut),
+    )
+}
+
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        div()
+        let viewport = window.viewport_size();
+        let has_selection = !self.selected_range.is_empty();
+
+        let menu_layers = self.context_menu.map(|position| {
+            let backdrop = deferred(
+                anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::dismiss_context_menu))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(Self::dismiss_context_menu),
+                        ),
+                ),
+            );
+            let panel = deferred(
+                anchored()
+                    .position(position)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        div()
+                            .w(px(178.))
+                            .p(px(4.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme::POPUP))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                            .child(menu_item(
+                                "input-context-paste",
+                                "粘贴",
+                                "Ctrl+V",
+                                true,
+                                cx.listener(Self::context_menu_paste),
+                            ))
+                            .child(menu_item(
+                                "input-context-copy",
+                                "复制",
+                                "Ctrl+C",
+                                has_selection,
+                                cx.listener(Self::context_menu_copy),
+                            ))
+                            .child(menu_item(
+                                "input-context-cut",
+                                "剪切",
+                                "Ctrl+X",
+                                has_selection,
+                                cx.listener(Self::context_menu_cut),
+                            ))
+                            .child(
+                                div()
+                                    .h(px(1.))
+                                    .mx(px(4.))
+                                    .my(px(2.))
+                                    .bg(rgb(theme::BORDER_SOFT)),
+                            )
+                            .child(menu_item(
+                                "input-context-select-all",
+                                "全选",
+                                "Ctrl+A",
+                                true,
+                                cx.listener(Self::context_menu_select_all),
+                            )),
+                    ),
+            )
+            .with_priority(1);
+            (backdrop, panel)
+        });
+
+        let mut root = div()
             .flex()
             .items_center()
             .key_context("TextInput")
@@ -741,22 +966,71 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::close_context_menu))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_right_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .w_full()
             .h(px(32.))
             .px(px(9.))
-            .overflow_hidden()
             .bg(rgb(theme::POPUP))
             .border_1()
             .border_color(if focused { rgb(theme::ACCENT) } else { rgb(theme::BORDER) })
             .rounded(px(6.))
             .text_size(px(13.))
             .line_height(px(18.))
-            .text_color(rgb(theme::TEXT))
-            .child(div().w_full().child(TextElement { input: cx.entity() }))
+            .text_color(rgb(theme::TEXT));
+
+        if let Some((backdrop, panel)) = menu_layers {
+            root = root.child(backdrop).child(panel);
+        }
+
+        root.child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .child(TextElement { input: cx.entity() }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paste_sanitizes_newlines() {
+        assert_eq!(sanitize_pasted_text("a\r\nb\nc"), "a  b c");
+        assert_eq!(sanitize_pasted_text("plain"), "plain");
+    }
+
+    #[test]
+    fn ctrl_shortcuts_are_registered() {
+        let bindings = key_bindings();
+        let has_ctrl = |key: &str| {
+            bindings.iter().any(|binding| {
+                binding.keystrokes().first().is_some_and(|keystroke| {
+                    let inner = keystroke.inner();
+                    inner.key == key
+                        && inner.modifiers.control
+                        && !inner.modifiers.platform
+                        && !inner.modifiers.alt
+                        && !inner.modifiers.shift
+                })
+            })
+        };
+        assert!(has_ctrl("v"), "ctrl-v paste binding missing");
+        assert!(has_ctrl("c"), "ctrl-c copy binding missing");
+        assert!(has_ctrl("x"), "ctrl-x cut binding missing");
+        assert!(has_ctrl("a"), "ctrl-a select-all binding missing");
+        assert!(bindings.iter().any(|binding| {
+            binding
+                .keystrokes()
+                .first()
+                .is_some_and(|keystroke| keystroke.inner().key == "escape")
+        }));
     }
 }
 
