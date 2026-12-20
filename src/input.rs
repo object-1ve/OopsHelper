@@ -4,6 +4,7 @@
 //! trimmed to a compact single-line field with IME, selection and clipboard support.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, Div, Element, ElementId,
@@ -36,8 +37,51 @@ actions!(
     ]
 );
 
+const BLINK_INTERVAL_MS: u64 = 530;
+const BLINK_ACTIVE_TICK_MS: u64 = 50;
+const BLINK_IDLE_POLL_MS: u64 = 180;
+
 fn sanitize_pasted_text(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
+}
+
+/// Pure caret-blink state machine: toggles visibility every
+/// `BLINK_INTERVAL_MS` while active and restarts the phase whenever the
+/// input's epoch changes (typing, caret move, click).
+#[derive(Default)]
+struct BlinkClock {
+    elapsed_ms: u64,
+    last_epoch: u64,
+    was_active: bool,
+}
+
+impl BlinkClock {
+    /// Returns `Some(new_visible)` when visibility should flip.
+    fn tick(&mut self, active: bool, epoch: u64, visible: bool, tick_ms: u64) -> Option<bool> {
+        if !active {
+            self.elapsed_ms = 0;
+            self.last_epoch = epoch;
+            self.was_active = false;
+            return (!visible).then_some(true);
+        }
+        if !self.was_active {
+            self.was_active = true;
+            self.elapsed_ms = 0;
+            self.last_epoch = epoch;
+            return (!visible).then_some(true);
+        }
+        if epoch != self.last_epoch {
+            self.last_epoch = epoch;
+            self.elapsed_ms = 0;
+            return (!visible).then_some(true);
+        }
+        self.elapsed_ms += tick_ms;
+        if self.elapsed_ms >= BLINK_INTERVAL_MS {
+            self.elapsed_ms = 0;
+            return Some(!visible);
+        }
+        None
+    }
 }
 
 pub fn key_bindings() -> Vec<KeyBinding> {
@@ -77,6 +121,12 @@ pub struct TextInput {
     mask: bool,
     /// Window position of the open right-click context menu, if any.
     context_menu: Option<Point<Pixels>>,
+    /// Whether the caret is allowed to blink (input focused and window active).
+    cursor_blink_active: bool,
+    /// Current caret visibility phase.
+    cursor_blink_visible: bool,
+    /// Bumped on any caret/typing activity to restart the blink phase.
+    blink_epoch: u64,
 }
 
 impl TextInput {
@@ -85,7 +135,7 @@ impl TextInput {
         initial: impl Into<SharedString>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self {
+        let input = Self {
             focus_handle: cx.focus_handle(),
             content: initial.into(),
             placeholder: placeholder.into(),
@@ -97,7 +147,53 @@ impl TextInput {
             is_selecting: false,
             mask: false,
             context_menu: None,
-        }
+            cursor_blink_active: false,
+            cursor_blink_visible: true,
+            blink_epoch: 0,
+        };
+
+        cx.spawn(async move |this, cx| {
+            let mut clock = BlinkClock::default();
+            loop {
+                let active_now = match this.update(cx, |input, _| input.cursor_blink_active) {
+                    Ok(active) => active,
+                    Err(_) => break,
+                };
+                let tick_ms = if active_now {
+                    BLINK_ACTIVE_TICK_MS
+                } else {
+                    BLINK_IDLE_POLL_MS
+                };
+                cx.background_executor()
+                    .timer(Duration::from_millis(tick_ms))
+                    .await;
+                let updated = this.update(cx, |input, cx| {
+                    let effective_tick = if active_now { tick_ms } else { 0 };
+                    if let Some(next_visible) = clock.tick(
+                        input.cursor_blink_active,
+                        input.blink_epoch,
+                        input.cursor_blink_visible,
+                        effective_tick,
+                    ) {
+                        if input.cursor_blink_visible != next_visible {
+                            input.cursor_blink_visible = next_visible;
+                            cx.notify();
+                        }
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        input
+    }
+
+    fn reset_blink(&mut self) {
+        self.cursor_blink_visible = true;
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
     }
 
     pub fn new_secret(
@@ -150,6 +246,7 @@ impl TextInput {
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
         self.marked_range = None;
+        self.reset_blink();
         cx.notify();
     }
 
@@ -282,6 +379,7 @@ impl TextInput {
     ) {
         window.focus(&self.focus_handle, cx);
         self.is_selecting = false;
+        self.reset_blink();
         self.context_menu = Some(event.position);
         cx.notify();
     }
@@ -368,6 +466,7 @@ impl TextInput {
     }
 
     fn move_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.reset_blink();
         self.selected_range = offset..offset;
         self.selection_reversed = false;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -402,6 +501,7 @@ impl TextInput {
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
+        self.reset_blink();
         if self.selection_reversed {
             self.selected_range.start = offset
         } else {
@@ -526,6 +626,7 @@ impl EntityInputHandler for TextInput {
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.marked_range = None;
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -556,6 +657,7 @@ impl EntityInputHandler for TextInput {
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.selection_reversed = false;
         self.marked_range.take();
+        self.reset_blink();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
@@ -593,6 +695,7 @@ impl EntityInputHandler for TextInput {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        self.reset_blink();
 
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -802,7 +905,10 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
+        let (focus_handle, blink_visible) = {
+            let input = self.input.read(cx);
+            (input.focus_handle.clone(), input.cursor_blink_visible)
+        };
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -823,6 +929,8 @@ impl Element for TextElement {
         .unwrap();
 
         if focus_handle.is_focused(window)
+            && window.is_window_active()
+            && blink_visible
             && let Some(cursor) = prepaint.cursor.take()
         {
             window.paint_quad(cursor);
@@ -873,6 +981,13 @@ fn menu_item(
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
+        let blink_allowed = focused && window.is_window_active();
+        let was_active = self.cursor_blink_active;
+        self.cursor_blink_active = blink_allowed;
+        if blink_allowed && !was_active {
+            self.cursor_blink_visible = true;
+            self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        }
         let viewport = window.viewport_size();
         let has_selection = !self.selected_range.is_empty();
 
@@ -1004,6 +1119,41 @@ mod tests {
     fn paste_sanitizes_newlines() {
         assert_eq!(sanitize_pasted_text("a\r\nb\nc"), "a  b c");
         assert_eq!(sanitize_pasted_text("plain"), "plain");
+    }
+
+    #[test]
+    fn blink_clock_toggles_and_resets_on_activity() {
+        let mut clock = BlinkClock::default();
+        let mut visible = true;
+        // First tick activates without toggling.
+        assert_eq!(clock.tick(true, 0, visible, 0), None);
+        for _ in 0..10 {
+            assert_eq!(clock.tick(true, 0, visible, 50), None);
+        }
+        assert_eq!(clock.tick(true, 0, visible, 50), Some(false));
+        visible = false;
+        for _ in 0..10 {
+            assert_eq!(clock.tick(true, 0, visible, 50), None);
+        }
+        assert_eq!(clock.tick(true, 0, visible, 50), Some(true));
+        visible = true;
+
+        // Caret activity (new epoch) restarts the blink interval.
+        for _ in 0..8 {
+            assert_eq!(clock.tick(true, 0, visible, 50), None);
+        }
+        assert_eq!(clock.tick(true, 1, visible, 0), None);
+        for _ in 0..10 {
+            assert_eq!(clock.tick(true, 1, visible, 50), None);
+        }
+        assert_eq!(clock.tick(true, 1, visible, 50), Some(false));
+    }
+
+    #[test]
+    fn blink_clock_restores_caret_when_inactive() {
+        let mut clock = BlinkClock::default();
+        assert_eq!(clock.tick(false, 0, false, 0), Some(true));
+        assert_eq!(clock.tick(false, 0, true, 0), None);
     }
 
     #[test]
