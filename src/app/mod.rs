@@ -168,6 +168,9 @@ struct PersistedRun {
     exit_code: Option<i32>,
     started_at: Option<String>,
     finished_at: Option<String>,
+    /// Total active running seconds, stored so the duration survives restarts.
+    #[serde(default)]
+    elapsed_secs: u64,
     log_path: Option<String>,
     #[serde(default)]
     publish_base: Option<String>,
@@ -202,6 +205,10 @@ struct RunEntry {
     exit_code: Option<i32>,
     started_at: Option<String>,
     finished_at: Option<String>,
+    /// Accumulated active running time of finished segments (seconds).
+    elapsed_secs: u64,
+    /// Start of the live running segment; folded into `elapsed_secs` when it ends.
+    active_since: Option<Instant>,
     log_path: Option<PathBuf>,
     control: Option<RunControl>,
     publish_base: Option<String>,
@@ -227,6 +234,8 @@ impl RunEntry {
             exit_code: None,
             started_at: None,
             finished_at: None,
+            elapsed_secs: 0,
+            active_since: None,
             log_path: None,
             control: None,
             publish_base: None,
@@ -238,6 +247,29 @@ impl RunEntry {
             closed_at: None,
             publish_error: None,
             publishing: false,
+        }
+    }
+
+    /// Total active running time: finished segments plus the live segment.
+    pub(super) fn total_elapsed_secs(&self) -> u64 {
+        self.elapsed_secs
+            + self
+                .active_since
+                .map(|since| since.elapsed().as_secs())
+                .unwrap_or(0)
+    }
+
+    /// Start timing the live running segment (no-op if already timing).
+    pub(super) fn start_timing(&mut self) {
+        if self.active_since.is_none() {
+            self.active_since = Some(Instant::now());
+        }
+    }
+
+    /// Fold the live segment into `elapsed_secs` and stop timing.
+    pub(super) fn finish_timing(&mut self) {
+        if let Some(since) = self.active_since.take() {
+            self.elapsed_secs += since.elapsed().as_secs();
         }
     }
 }

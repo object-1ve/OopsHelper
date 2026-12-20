@@ -1,5 +1,8 @@
 use super::persistence::{parse_persisted_runs, validate_local_repo};
-use super::widgets::{issue_matches, readable_label_color, short_date, tail_lines};
+use super::widgets::{
+    format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
+    tail_lines,
+};
 use super::*;
 use crate::github::{Issue, Label, User};
 use crate::omp::RunStatus;
@@ -79,6 +82,80 @@ fn initial_repo_defaults_to_oops_editor() {
         initial_repo(Some("https://github.com/foo/bar/".into())),
         "foo/bar"
     );
+}
+
+#[test]
+fn durations_format_seconds_minutes_and_hours() {
+    assert_eq!(format_duration(0), "0 秒");
+    assert_eq!(format_duration(42), "42 秒");
+    assert_eq!(format_duration(65), "1 分 05 秒");
+    assert_eq!(format_duration(3661), "1 小时 01 分 01 秒");
+    assert_eq!(format_duration_compact(0), "0秒");
+    assert_eq!(format_duration_compact(42), "42秒");
+    assert_eq!(format_duration_compact(65), "1分05秒");
+    assert_eq!(format_duration_compact(3661), "1时01分");
+}
+
+#[test]
+fn run_entry_accumulates_elapsed_time() {
+    let mut entry = RunEntry::queued(sample_issue(), std::path::PathBuf::from("D:/repo"));
+    assert_eq!(entry.total_elapsed_secs(), 0);
+
+    entry.elapsed_secs = 10;
+    entry.active_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+    assert!(entry.total_elapsed_secs() >= 15);
+
+    entry.finish_timing();
+    assert!(entry.elapsed_secs >= 15);
+    assert!(entry.active_since.is_none());
+    let frozen = entry.total_elapsed_secs();
+    assert_eq!(frozen, entry.elapsed_secs);
+
+    // Timing again adds on top of the accumulated total.
+    entry.active_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(3));
+    assert!(entry.total_elapsed_secs() >= frozen + 3);
+}
+
+#[test]
+fn persisted_elapsed_secs_roundtrips_and_backfills_legacy_runs() {
+    let issue = sample_issue();
+    let text = serde_json::json!({
+        "runs": [
+            {
+                "repo": "o/r", "number": 42, "issue": issue, "repo_dir": "D:/repo",
+                "status": "done", "session_id": null, "output": "ok", "exit_code": 0,
+                "started_at": "10:00:00", "finished_at": "10:05:00", "elapsed_secs": 125,
+                "log_path": null
+            },
+            {
+                "repo": "o/r", "number": 43, "issue": issue, "repo_dir": "D:/repo",
+                "status": "done", "session_id": null, "output": "ok", "exit_code": 0,
+                "started_at": "10:00:00", "finished_at": "10:01:46",
+                "log_path": null
+            },
+            {
+                "repo": "o/r", "number": 44, "issue": issue, "repo_dir": "D:/repo",
+                "status": "done", "session_id": null, "output": "[继续] 手动继续\nok", "exit_code": 0,
+                "started_at": "10:00:00", "finished_at": "10:10:00",
+                "log_path": null
+            },
+            {
+                "repo": "o/r", "number": 45, "issue": issue, "repo_dir": "D:/repo",
+                "status": "done", "session_id": null, "output": "ok", "exit_code": 0,
+                "started_at": "23:59:30", "finished_at": "00:00:30",
+                "log_path": null
+            }
+        ]
+    })
+    .to_string();
+    let loaded = parse_persisted_runs(&text);
+    assert_eq!(loaded.len(), 4);
+    assert_eq!(loaded[0].2.elapsed_secs, 125);
+    assert_eq!(loaded[1].2.elapsed_secs, 106);
+    // Resumed legacy runs cannot be derived from timestamps alone.
+    assert_eq!(loaded[2].2.elapsed_secs, 0);
+    // Midnight crossing.
+    assert_eq!(loaded[3].2.elapsed_secs, 60);
 }
 
 #[test]

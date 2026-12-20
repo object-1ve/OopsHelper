@@ -41,6 +41,34 @@ pub(super) fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
 }
 
+/// Human-readable duration: `42 秒`, `1 分 05 秒`, `1 小时 02 分 03 秒`.
+pub(super) fn format_duration(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours} 小时 {minutes:02} 分 {seconds:02} 秒")
+    } else if minutes > 0 {
+        format!("{minutes} 分 {seconds:02} 秒")
+    } else {
+        format!("{seconds} 秒")
+    }
+}
+
+/// Compact duration for dense rows: `42秒`, `1分05秒`, `1时02分`.
+pub(super) fn format_duration_compact(secs: u64) -> String {
+    let hours = secs / 3600;
+    let minutes = (secs % 3600) / 60;
+    let seconds = secs % 60;
+    if hours > 0 {
+        format!("{hours}时{minutes:02}分")
+    } else if minutes > 0 {
+        format!("{minutes}分{seconds:02}秒")
+    } else {
+        format!("{seconds}秒")
+    }
+}
+
 pub(super) fn run_status_style(status: RunStatus) -> (&'static str, u32) {
     match status {
         RunStatus::Queued => ("排队中", theme::TEXT_MUTED),

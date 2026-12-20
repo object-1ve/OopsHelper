@@ -245,6 +245,7 @@ impl OopsHelper {
                     entry.status = RunStatus::Failed;
                     entry.output = format!("写入提示词文件失败：{err}");
                     entry.finished_at = Some(omp::hms_now());
+                    entry.finish_timing();
                     continue;
                 }
 
@@ -263,6 +264,7 @@ impl OopsHelper {
                         if !resume {
                             entry.started_at = Some(omp::hms_now());
                         }
+                        entry.start_timing();
                         entry.exit_code = None;
                         entry.log_path = Some(log_path);
                         entry.control = Some(control.clone());
@@ -273,6 +275,7 @@ impl OopsHelper {
                         entry.output = err;
                         entry.finished_at = Some(omp::hms_now());
                         entry.control = None;
+                        entry.finish_timing();
                         None
                     }
                 }
@@ -338,6 +341,10 @@ impl OopsHelper {
                                 changed = true;
                             }
                         }
+                        if entry.status != RunStatus::Running && entry.active_since.is_some() {
+                            entry.finish_timing();
+                            changed = true;
+                        }
                     }
                     if finished {
                         this.active_run = None;
@@ -348,6 +355,13 @@ impl OopsHelper {
                             this.pump_queue(cx);
                         }
                     } else if changed {
+                        this.persist_runs(false);
+                    } else if this
+                        .runs
+                        .get(&key)
+                        .is_some_and(|entry| entry.status == RunStatus::Running)
+                    {
+                        // Keep the persisted elapsed duration fresh during long silent tool calls.
                         this.persist_runs(false);
                     }
                     cx.notify();
@@ -449,6 +463,7 @@ impl OopsHelper {
                                     control.cancel();
                                 }
                                 entry.status = RunStatus::Paused;
+                                entry.finish_timing();
                                 if entry.finished_at.is_none() {
                                     entry.finished_at = Some(omp::hms_now());
                                 }

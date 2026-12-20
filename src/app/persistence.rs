@@ -23,6 +23,35 @@ pub(super) fn runs_path() -> Option<PathBuf> {
         .map(|dir| dir.join("OopsHelper").join("runs.json"))
 }
 
+fn parse_hms(text: &str) -> Option<u64> {
+    let mut parts = text.split(':');
+    let hours: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let seconds: u64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || minutes >= 60 || seconds >= 60 {
+        return None;
+    }
+    Some(hours * 3600 + minutes * 60 + seconds)
+}
+
+/// Best-effort duration for runs persisted before `elapsed_secs` existed:
+/// single-segment runs (no resume marker) can use `finished_at - started_at`.
+fn legacy_elapsed_secs(started_at: Option<&str>, finished_at: Option<&str>, output: &str) -> u64 {
+    if output.contains("[继续]") {
+        return 0;
+    }
+    let (Some(start), Some(end)) = (started_at.and_then(parse_hms), finished_at.and_then(parse_hms))
+    else {
+        return 0;
+    };
+    if end >= start {
+        end - start
+    } else {
+        // The run crossed midnight.
+        end + 86_400 - start
+    }
+}
+
 pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
     let Ok(file) = serde_json::from_str::<PersistedRuns>(text) else {
         return Vec::new();
@@ -35,6 +64,15 @@ pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
                 RunStatus::Queued | RunStatus::Running => RunStatus::Paused,
                 other => other,
             };
+            let elapsed_secs = if run.elapsed_secs > 0 {
+                run.elapsed_secs
+            } else {
+                legacy_elapsed_secs(
+                    run.started_at.as_deref(),
+                    run.finished_at.as_deref(),
+                    &run.output,
+                )
+            };
             let entry = RunEntry {
                 issue: run.issue,
                 repo_dir: PathBuf::from(run.repo_dir),
@@ -45,6 +83,8 @@ pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
                 exit_code: run.exit_code,
                 started_at: run.started_at,
                 finished_at: run.finished_at,
+                elapsed_secs,
+                active_since: None,
                 log_path: run.log_path.map(PathBuf::from),
                 control: None,
                 publish_base: run.publish_base,
@@ -188,6 +228,7 @@ impl OopsHelper {
                 exit_code: entry.exit_code,
                 started_at: entry.started_at.clone(),
                 finished_at: entry.finished_at.clone(),
+                elapsed_secs: entry.total_elapsed_secs(),
                 log_path: entry
                     .log_path
                     .as_ref()

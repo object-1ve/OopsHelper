@@ -7,7 +7,7 @@ use gpui::{
 
 use super::OopsHelper;
 use super::runs::is_resumable;
-use super::widgets::state_dot;
+use super::widgets::{format_duration_compact, state_dot};
 use crate::github::Issue;
 use crate::omp::RunStatus;
 use crate::theme;
@@ -240,16 +240,21 @@ impl OopsHelper {
 
         if let Some(issue) = selected {
             let issue_number = issue.number;
-            let run_status = self
-                .runs
-                .get(&(self.repo.clone(), issue_number))
-                .map(|entry| entry.status);
+            let run_entry = self.runs.get(&(self.repo.clone(), issue_number));
+            let run_status = run_entry.map(|entry| entry.status);
             let dispatch_label = match run_status {
-                Some(RunStatus::Queued) => "排队中…",
-                Some(RunStatus::Running) => "omp 修复中…",
-                Some(status) if is_resumable(status) => "继续修复",
-                Some(_) => "重新派发",
-                None => "交给 omp 修复",
+                Some(RunStatus::Queued) => "排队中…".to_string(),
+                Some(RunStatus::Running) => format!(
+                    "omp 修复中 {}…",
+                    format_duration_compact(
+                        run_entry
+                            .map(|entry| entry.total_elapsed_secs())
+                            .unwrap_or(0)
+                    )
+                ),
+                Some(status) if is_resumable(status) => "继续修复".to_string(),
+                Some(_) => "重新派发".to_string(),
+                None => "交给 omp 修复".to_string(),
             };
             let dispatch_disabled =
                 matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));

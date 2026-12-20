@@ -4,8 +4,8 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
 use super::runs::is_resumable;
 use super::widgets::{
-    parse_hex_color, readable_label_color, run_status_style, short_date, short_hash, state_badge,
-    tail_lines,
+    format_duration, parse_hex_color, readable_label_color, run_status_style, short_date,
+    short_hash, state_badge, tail_lines,
 };
 use super::{OopsHelper, PublishAction};
 use crate::github::Issue;
@@ -86,6 +86,12 @@ impl OopsHelper {
                 }
                 if let Some(finished) = &entry.finished_at {
                     parts.push(format!("结束 {finished}"));
+                }
+                let total = entry.total_elapsed_secs();
+                if entry.status == RunStatus::Running {
+                    parts.push(format!("已运行 {}", format_duration(total)));
+                } else if total > 0 {
+                    parts.push(format!("总耗时 {}", format_duration(total)));
                 }
             }
             card = card.child(

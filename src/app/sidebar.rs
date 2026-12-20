@@ -2,8 +2,11 @@
 
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 
-use super::widgets::{field_label, parse_hex_color, run_status_style, short_date, state_dot};
+use super::widgets::{
+    field_label, format_duration_compact, parse_hex_color, run_status_style, short_date, state_dot,
+};
 use super::{OopsHelper, StateFilter};
+use crate::omp::RunStatus;
 use crate::theme;
 
 impl OopsHelper {
@@ -347,13 +350,26 @@ impl OopsHelper {
                         .as_ref()
                         .map(|user| user.login.as_str())
                         .unwrap_or("unknown");
-                    let run_status = self
-                        .runs
-                        .get(&(self.repo.clone(), issue.number))
-                        .map(|entry| entry.status);
+                    let run_entry = self.runs.get(&(self.repo.clone(), issue.number));
+                    let run_status = run_entry.map(|entry| entry.status);
                     let (run_label, run_color) = run_status
                         .map(run_status_style)
                         .unwrap_or(("", theme::TEXT_DIM));
+                    let run_text = match run_entry {
+                        Some(entry) => {
+                            let total = entry.total_elapsed_secs();
+                            match entry.status {
+                                RunStatus::Running => {
+                                    format!("{run_label} {}", format_duration_compact(total))
+                                }
+                                _ if total > 0 => {
+                                    format!("{run_label} · {}", format_duration_compact(total))
+                                }
+                                _ => run_label.to_string(),
+                            }
+                        }
+                        None => String::new(),
+                    };
 
                     div()
                         .id(("issue-row", issue.number))
@@ -429,7 +445,7 @@ impl OopsHelper {
                                             .text_size(px(10.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(run_color))
-                                            .child(run_label),
+                                            .child(run_text),
                                     )
                                 }),
                         )
