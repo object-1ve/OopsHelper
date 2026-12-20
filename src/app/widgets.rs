@@ -48,7 +48,7 @@ pub(super) fn run_status_style(status: RunStatus) -> (&'static str, u32) {
         RunStatus::Paused => ("已暂停 · 可继续", theme::PAUSED),
         RunStatus::Done => ("已修复", theme::OPEN),
         RunStatus::Failed => ("修复失败", theme::ERROR),
-        RunStatus::Stopped => ("已停止", theme::TEXT_MUTED),
+        RunStatus::Stopped => ("已停止 · 可继续", theme::TEXT_MUTED),
     }
 }
 

@@ -6,6 +6,7 @@ use gpui::{
 };
 
 use super::OopsHelper;
+use super::runs::is_resumable;
 use super::widgets::state_dot;
 use crate::github::Issue;
 use crate::omp::RunStatus;
@@ -246,7 +247,7 @@ impl OopsHelper {
             let dispatch_label = match run_status {
                 Some(RunStatus::Queued) => "排队中…",
                 Some(RunStatus::Running) => "omp 修复中…",
-                Some(RunStatus::Paused) => "继续修复",
+                Some(status) if is_resumable(status) => "继续修复",
                 Some(_) => "重新派发",
                 None => "交给 omp 修复",
             };

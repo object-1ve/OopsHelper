@@ -10,6 +10,11 @@ use super::{OopsHelper, RunEntry};
 use crate::github::Issue;
 use crate::omp::{self, RunControl, RunStatus};
 
+/// Runs that keep a persisted omp session and can be continued in place.
+pub(super) fn is_resumable(status: RunStatus) -> bool {
+    matches!(status, RunStatus::Paused | RunStatus::Stopped)
+}
+
 impl OopsHelper {
     /// Called from `on_window_should_close` / titlebar close. Returns true when
     /// the window may close right away; otherwise starts pausing active omp
@@ -107,7 +112,7 @@ impl OopsHelper {
         let Some(entry) = self.runs.get_mut(&key) else {
             return;
         };
-        if entry.status != RunStatus::Paused {
+        if !is_resumable(entry.status) {
             return;
         }
         if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
@@ -178,7 +183,7 @@ impl OopsHelper {
         };
         let key = (self.repo.clone(), number);
         match self.runs.get(&key).map(|entry| entry.status) {
-            Some(RunStatus::Paused) => {
+            Some(status) if is_resumable(status) => {
                 self.resume_issue(number, cx);
                 return;
             }

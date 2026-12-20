@@ -2,6 +2,7 @@
 
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
+use super::runs::is_resumable;
 use super::widgets::{
     parse_hex_color, readable_label_color, run_status_style, short_date, short_hash, state_badge,
     tail_lines,
@@ -94,8 +95,16 @@ impl OopsHelper {
                     .child(parts.join(" · ")),
             );
 
-            if entry.status == RunStatus::Paused {
+            if is_resumable(entry.status) {
                 let issue_number = issue.number;
+                let (note, note_color) = if entry.status == RunStatus::Paused {
+                    (
+                        "omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。",
+                        theme::PAUSED,
+                    )
+                } else {
+                    ("omp 会话已停止并保存在本地，可继续同一会话。", theme::TEXT_MUTED)
+                };
                 card = card.child(
                     div()
                         .flex()
@@ -105,8 +114,8 @@ impl OopsHelper {
                         .child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(theme::PAUSED))
-                                .child("omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。"),
+                                .text_color(rgb(note_color))
+                                .child(note),
                         )
                         .child(
                             div()
@@ -134,6 +143,7 @@ impl OopsHelper {
                 let placeholder = match entry.status {
                     RunStatus::Queued => "等待队列执行…",
                     RunStatus::Paused => "omp 会话已暂停，点击「继续修复」恢复同一会话。",
+                    RunStatus::Stopped => "omp 会话已停止，点击「继续修复」恢复同一会话。",
                     _ => "等待 omp RPC 输出…",
                 };
                 card = card.child(

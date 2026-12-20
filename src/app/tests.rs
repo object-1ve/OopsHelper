@@ -297,6 +297,17 @@ fn repo_list_normalizes_dedupes_and_includes_current() {
 }
 
 #[test]
+fn paused_and_stopped_runs_are_resumable() {
+    use super::runs::is_resumable;
+    assert!(is_resumable(RunStatus::Paused));
+    assert!(is_resumable(RunStatus::Stopped));
+    assert!(!is_resumable(RunStatus::Queued));
+    assert!(!is_resumable(RunStatus::Running));
+    assert!(!is_resumable(RunStatus::Done));
+    assert!(!is_resumable(RunStatus::Failed));
+}
+
+#[test]
 fn validates_local_repo_path() {
     assert!(validate_local_repo("").is_err());
     assert!(validate_local_repo("D:\\definitely-not-a-real-path-oopshelper").is_err());

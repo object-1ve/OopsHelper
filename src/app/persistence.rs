@@ -227,7 +227,10 @@ impl OopsHelper {
                 run_repo == &repo
                     && matches!(
                         entry.status,
-                        RunStatus::Paused | RunStatus::Queued | RunStatus::Running
+                        RunStatus::Paused
+                            | RunStatus::Stopped
+                            | RunStatus::Queued
+                            | RunStatus::Running
                     )
             })
             .map(|(_, entry)| entry.issue.clone())
@@ -245,7 +248,7 @@ impl OopsHelper {
                 .map(|entry| entry.status)
             {
                 Some(RunStatus::Paused) => 0,
-                Some(RunStatus::Queued | RunStatus::Running) => 1,
+                Some(RunStatus::Stopped | RunStatus::Queued | RunStatus::Running) => 1,
                 _ => 2,
             }
         });
