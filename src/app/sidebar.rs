@@ -224,10 +224,13 @@ impl OopsHelper {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT))
-                    .child(format!(
-                        "定时自动拉取 issue（{} 秒）",
-                        self.poll_interval_secs
-                    )),
+                    .child(match self.poll_countdown() {
+                        Some(countdown) => format!("定时自动拉取 issue（{countdown}）"),
+                        None => format!(
+                            "定时自动拉取 issue（{} 秒）",
+                            self.poll_interval_secs
+                        ),
+                    }),
             );
 
         let repo_chips = div()

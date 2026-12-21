@@ -142,8 +142,11 @@ impl OopsHelper {
             if self.auto_dispatch {
                 parts.push("自动派发 ON".to_string());
             }
-            if self.auto_poll {
-                parts.push(format!("定时拉取 ON（{} 秒）", self.poll_interval_secs));
+            if let Some(countdown) = self.poll_countdown() {
+                parts.push(format!(
+                    "定时拉取 ON（间隔 {} 秒 · {countdown}）",
+                    self.poll_interval_secs
+                ));
             }
             if let Some((remaining, limit)) = self.rate {
                 parts.push(format!("API {remaining}/{limit}"));

@@ -17,8 +17,9 @@ pub(super) const POLL_INTERVAL_MIN_SECS: u64 = 10;
 pub(super) const POLL_INTERVAL_MAX_SECS: u64 = 3600;
 /// Background/unfocused polls slow down by this factor.
 const POLL_BACKGROUND_FACTOR: u64 = 5;
-/// How often the background loop wakes up to check whether a poll is due.
-const POLL_TICK_SECS: u64 = 5;
+/// How often the background loop wakes up to check whether a poll is due and
+/// refresh the live countdown.
+const POLL_TICK_SECS: u64 = 1;
 /// Upper bound for exponential failure backoff.
 const POLL_BACKOFF_MAX_SECS: u64 = 900;
 /// Overlap subtracted from the newest `updated_at` when building `since`,
@@ -81,6 +82,24 @@ pub(super) fn poll_interval_secs(
     base.saturating_mul(1u64 << exponent).min(cap).max(base)
 }
 
+/// Whole seconds remaining until the next poll, rounded up so a fresh
+/// interval starts at its full length and reaches zero only once due.
+pub(super) fn poll_remaining_secs(elapsed: Duration, interval_secs: u64) -> u64 {
+    let remaining = Duration::from_secs(interval_secs).saturating_sub(elapsed);
+    remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0)
+}
+
+/// Live countdown label shown in the status bar and sidebar.
+pub(super) fn format_poll_countdown(remaining_secs: u64, in_flight: bool) -> String {
+    if in_flight {
+        "正在拉取…".to_string()
+    } else if remaining_secs == 0 {
+        "即将拉取".to_string()
+    } else {
+        format!("{remaining_secs} 秒后")
+    }
+}
+
 /// Rate-limit responses get the longest backoff immediately instead of
 /// ramping up over several polls.
 pub(super) fn is_rate_limit_error(message: &str) -> bool {
@@ -137,7 +156,13 @@ impl OopsHelper {
                 cx.background_executor()
                     .timer(Duration::from_secs(POLL_TICK_SECS))
                     .await;
-                let request = match this.update(cx, |this, _| this.poll_due()) {
+                let request = match this.update(cx, |this, cx| {
+                    let request = this.poll_due();
+                    if this.auto_poll {
+                        cx.notify();
+                    }
+                    request
+                }) {
                     Ok(request) => request,
                     Err(_) => break,
                 };
@@ -171,6 +196,23 @@ impl OopsHelper {
             }
         })
         .detach();
+    }
+
+    /// Countdown to the next scheduled poll, or `None` when auto-poll is off.
+    pub(super) fn poll_countdown(&self) -> Option<String> {
+        if !self.auto_poll {
+            return None;
+        }
+        let interval = poll_interval_secs(
+            self.window_active,
+            self.poll_failures,
+            self.poll_interval_secs,
+        );
+        let remaining = self
+            .poll_last_attempt
+            .map(|last| poll_remaining_secs(last.elapsed(), interval))
+            .unwrap_or(0);
+        Some(format_poll_countdown(remaining, self.poll_in_flight))
     }
 
     fn poll_due(&mut self) -> Option<PollRequest> {

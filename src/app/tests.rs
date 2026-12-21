@@ -1,7 +1,7 @@
 use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
 use super::poll::{
-    clamp_poll_interval_secs, is_rate_limit_error, merge_poll_issues, parse_poll_interval_secs,
-    poll_interval_secs, poll_since,
+    clamp_poll_interval_secs, format_poll_countdown, is_rate_limit_error, merge_poll_issues,
+    parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_since,
 };
 use super::sidebar::issue_status_hints;
 use super::widgets::{
@@ -494,6 +494,26 @@ fn poll_interval_input_parses_seconds_and_rejects_invalid_values() {
     assert!(parse_poll_interval_secs("").is_err());
     assert!(parse_poll_interval_secs("abc").is_err());
     assert!(parse_poll_interval_secs("1.5").is_err());
+}
+
+#[test]
+fn poll_remaining_rounds_up_and_clamps_at_zero() {
+    use std::time::Duration;
+    assert_eq!(poll_remaining_secs(Duration::ZERO, 60), 60);
+    assert_eq!(poll_remaining_secs(Duration::from_millis(1), 60), 60);
+    assert_eq!(poll_remaining_secs(Duration::from_millis(1500), 60), 59);
+    assert_eq!(poll_remaining_secs(Duration::from_millis(59_500), 60), 1);
+    assert_eq!(poll_remaining_secs(Duration::from_secs(60), 60), 0);
+    assert_eq!(poll_remaining_secs(Duration::from_secs(120), 60), 0);
+    assert_eq!(poll_remaining_secs(Duration::from_secs(5), 10), 5);
+}
+
+#[test]
+fn poll_countdown_labels_cover_waiting_due_and_in_flight() {
+    assert_eq!(format_poll_countdown(42, false), "42 秒后");
+    assert_eq!(format_poll_countdown(1, false), "1 秒后");
+    assert_eq!(format_poll_countdown(0, false), "即将拉取");
+    assert_eq!(format_poll_countdown(42, true), "正在拉取…");
 }
 
 #[test]
