@@ -71,7 +71,7 @@ cargo build --release
 
 ### 2. 添加仓库
 
-在左侧「仓库 REPOSITORY」输入框或「设置 → 仓库」中添加仓库。支持以下格式（末尾 `/` 与 `.git` 会被归一化）：
+在左侧仓库输入框或「设置 → 仓库」中添加仓库。支持以下格式（末尾 `/` 与 `.git` 会被归一化）：
 
 | 平台 | 输入示例 | 规范化后的仓库键 |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ cargo build --release
 | GitLab | `gitlab:group/repo`、`gitlab.com/group/sub/repo`、`https://gitlab.com/group/sub/repo/-/issues` | `gitlab.com/group/sub/repo` |
 | Gitee | `gitee:owner/repo`、`gitee.com/owner/repo`、`https://gitee.com/owner/repo` | `gitee.com/owner/repo` |
 
-输入后点击「拉取 Issues」即可切换并加载；已配置仓库会显示为左侧标签，点击即可切换。「设置 → 仓库」可添加、移除仓库，并为每个仓库单独填写本地克隆路径。
+输入后点击右侧「拉取」即可切换并加载；配置多个仓库时会显示为左侧标签，点击即可切换。「设置 → 仓库」可添加、移除仓库，并为每个仓库单独填写本地克隆路径。
 
 ### 3. 配置本地仓库路径
 

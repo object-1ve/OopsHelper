@@ -19,70 +19,12 @@ impl OopsHelper {
             format!("{} / {}", visible.len(), self.issues.len())
         };
 
-        // Header with brand mark and refresh button.
-        let header = div()
-            .flex_none()
-            .h(px(48.))
-            .px(px(14.))
-            .flex()
-            .items_center()
-            .justify_between()
-            .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_BRIGHT))
-                            .child(if self.repo.is_empty() {
-                                "OopsHelper".to_string()
-                            } else {
-                                self.repo.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .child("Issue → omp 修复"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("refresh-button")
-                    .flex_none()
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .text_size(px(15.))
-                    .text_color(if self.loading {
-                        rgb(theme::TEXT_DIM)
-                    } else {
-                        rgb(theme::TEXT_MUTED)
-                    })
-                    .when(!self.loading, |element| {
-                        element
-                            .cursor_pointer()
-                            .hover(|style| style.bg(rgb(theme::HOVER)).text_color(rgb(theme::ACCENT)))
-                    })
-                    .child("↻")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-            );
-
-        // Controls: repo, token, fetch button, state filter, local filter.
-        let fetch_label = if self.loading { "拉取中…" } else { "拉取 Issues" };
+        // Controls: repo input + fetch button, repo chips, state filter, local filter.
+        let fetch_label = if self.loading { "拉取中…" } else { "拉取" };
         let fetch_button = div()
             .id("fetch-button")
-            .w_full()
+            .flex_none()
+            .w(px(68.))
             .h(px(32.))
             .flex()
             .items_center()
@@ -93,7 +35,7 @@ impl OopsHelper {
             } else {
                 rgb(theme::ACCENT_FILL)
             })
-            .text_size(px(13.))
+            .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if self.loading {
                 rgb(theme::TEXT_MUTED)
@@ -107,6 +49,18 @@ impl OopsHelper {
             })
             .child(fetch_label)
             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
+
+        let repo_row = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(self.repo_input.clone()),
+            )
+            .child(fetch_button);
 
         let state_tabs = div()
             .flex()
@@ -323,27 +277,8 @@ impl OopsHelper {
             .flex()
             .flex_col()
             .gap(px(7.))
-            .child(field_label("仓库 REPOSITORY"))
-            .child(self.repo_input.clone())
-            .child(
-                div()
-                    .px(px(2.))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child("输入 owner/repo 或 GitHub / GitLab / Gitee 仓库 URL 后点「拉取 Issues」添加并切换"),
-            )
-            .child(div().h(px(2.)))
-            .child(fetch_button)
-            .child(field_label("已配置仓库（点击切换）"))
-            .child(repo_chips)
-            .child(
-                div()
-                    .px(px(2.))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child("平台 Token（GitHub / GitLab / Gitee）在右上角 ⚙ 设置中配置"),
-            )
-            .child(div().h(px(2.)))
+            .child(repo_row)
+            .when(self.repos.len() > 1, |element| element.child(repo_chips))
             .child(state_tabs)
             .child(self.filter_input.clone())
             .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
@@ -753,7 +688,6 @@ impl OopsHelper {
             .bg(rgb(theme::CARD))
             .border_r_1()
             .border_color(rgb(theme::BORDER))
-            .child(header)
             .child(controls)
             .child(
                 div()
