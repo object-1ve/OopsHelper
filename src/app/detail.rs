@@ -570,7 +570,7 @@ impl OopsHelper {
             }
             let repo_dir_text = self.repo_dir_input.read(cx).content().trim().to_string();
             let hint = if repo_dir_text.is_empty() {
-                "尚未配置本地仓库。请在左侧填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
+                "尚未配置本地仓库。请在左侧栏或设置 → 仓库中填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
                     .to_string()
             } else {
                 format!(

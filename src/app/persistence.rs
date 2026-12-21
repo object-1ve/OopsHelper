@@ -1,5 +1,6 @@
 //! Config / runs persistence, local artifact paths and repo path validation.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -154,7 +155,7 @@ pub(super) fn artifact_paths(repo: &str, number: u64) -> (PathBuf, PathBuf) {
 pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
-        return Err("请先在左侧填写本地仓库路径（Git 仓库根目录）".to_string());
+        return Err("请先在左侧或设置中填写本地仓库路径（Git 仓库根目录）".to_string());
     }
     let path = PathBuf::from(trimmed);
     if !path.is_dir() {
@@ -166,15 +167,21 @@ pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+/// Store a trimmed local clone path for `repo`, removing the entry when blank.
+pub(super) fn set_repo_dir(repo_dirs: &mut HashMap<String, String>, repo: &str, raw: &str) {
+    let dir = raw.trim();
+    if dir.is_empty() {
+        repo_dirs.remove(repo);
+    } else {
+        repo_dirs.insert(repo.to_string(), dir.to_string());
+    }
+}
+
 impl OopsHelper {
     /// Copy the local repo path input into the per-repo map for the active repo.
     pub(super) fn remember_repo_dir(&mut self, cx: &mut Context<Self>) {
         let dir = self.repo_dir_input.read(cx).content().trim().to_string();
-        if dir.is_empty() {
-            self.repo_dirs.remove(&self.repo);
-        } else {
-            self.repo_dirs.insert(self.repo.clone(), dir);
-        }
+        set_repo_dir(&mut self.repo_dirs, &self.repo, &dir);
     }
 
     pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {

@@ -3,13 +3,14 @@
 //! Tabs: GitHub (token persistence), 仓库 (configured repos), 更新 (software
 //! update), 关于 (version + changelog).
 
-use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
-use super::persistence::config_path;
+use super::persistence::{config_path, set_repo_dir};
 use super::widgets::field_label;
 use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
 use crate::github;
+use crate::input::TextInput;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -64,6 +65,8 @@ impl OopsHelper {
             .update(cx, |input, cx| input.set_content(current, cx));
         self.settings_repo_input
             .update(cx, |input, cx| input.set_content("", cx));
+        self.remember_repo_dir(cx);
+        self.sync_settings_dir_inputs(cx);
         self.settings_error = None;
         self.settings_open = true;
         cx.notify();
@@ -73,12 +76,71 @@ impl OopsHelper {
         if !self.settings_open {
             return;
         }
+        self.save_config(cx);
         self.settings_open = false;
         self.settings_error = None;
         let current = self.saved_token.clone().unwrap_or_default();
         self.token_input
             .update(cx, |input, cx| input.set_content(current, cx));
         cx.notify();
+    }
+
+    /// Ensure every configured repo has a Settings → 仓库 local path input.
+    fn ensure_settings_dir_inputs(&mut self, cx: &mut Context<Self>) {
+        let repos = self.repos.clone();
+        self.settings_dir_inputs
+            .retain(|repo, _| repos.contains(repo));
+        for repo in repos {
+            if self.settings_dir_inputs.contains_key(&repo) {
+                continue;
+            }
+            let initial = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
+            let input = cx.new(|cx| {
+                TextInput::new("本地仓库路径，如 D:\\repos\\my-repo", initial, cx)
+            });
+            let key = repo.clone();
+            let subscription = cx.observe(&input, move |this, input, cx| {
+                this.on_settings_dir_changed(&key, &input, cx);
+            });
+            self.settings_dir_inputs
+                .insert(repo, (input, subscription));
+        }
+    }
+
+    /// Refresh the Settings local path inputs from the authoritative `repo_dirs` map.
+    fn sync_settings_dir_inputs(&mut self, cx: &mut Context<Self>) {
+        self.ensure_settings_dir_inputs(cx);
+        for repo in self.repos.clone() {
+            let dir = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
+            let Some(input) = self
+                .settings_dir_inputs
+                .get(&repo)
+                .map(|(input, _)| input.clone())
+            else {
+                continue;
+            };
+            if input.read(cx).content() != dir {
+                input.update(cx, |input, cx| input.set_content(dir, cx));
+            }
+        }
+    }
+
+    fn on_settings_dir_changed(
+        &mut self,
+        repo: &str,
+        input: &Entity<TextInput>,
+        cx: &mut Context<Self>,
+    ) {
+        let dir = input.read(cx).content().trim().to_string();
+        let previous = self.repo_dirs.get(repo).cloned().unwrap_or_default();
+        if previous == dir {
+            return;
+        }
+        set_repo_dir(&mut self.repo_dirs, repo, &dir);
+        if repo == self.repo {
+            self.repo_dir_input
+                .update(cx, |input, cx| input.set_content(dir, cx));
+        }
     }
 
     pub(super) fn add_repo_from_settings(&mut self, cx: &mut Context<Self>) {
@@ -94,6 +156,7 @@ impl OopsHelper {
         if !self.repos.contains(&repo) {
             self.repos.push(repo);
         }
+        self.ensure_settings_dir_inputs(cx);
         self.settings_repo_input
             .update(cx, |input, cx| input.set_content("", cx));
         self.settings_error = None;
@@ -105,6 +168,7 @@ impl OopsHelper {
         let was_active = self.repo == repo;
         self.repos.retain(|existing| existing != repo);
         self.repo_dirs.remove(repo);
+        self.settings_dir_inputs.remove(repo);
         if self.repos.is_empty() {
             let fallback = if was_active {
                 DEFAULT_REPO.to_string()
@@ -113,6 +177,7 @@ impl OopsHelper {
             };
             self.repos.push(fallback);
         }
+        self.ensure_settings_dir_inputs(cx);
         self.settings_error = None;
         if was_active {
             let next = self.repos[0].clone();
@@ -410,63 +475,77 @@ impl OopsHelper {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .max_h(px(220.))
+                    .max_h(px(280.))
                     .overflow_y_scroll()
                     .children(self.repos.iter().enumerate().map(|(index, repo)| {
                         let active = repo == &self.repo;
                         let remove_target = repo.clone();
-                        div()
+                        let dir_input = self
+                            .settings_dir_inputs
+                            .get(repo)
+                            .map(|(input, _)| input.clone());
+                        let mut row = div()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
+                            .flex_col()
+                            .gap(px(6.))
                             .px(px(10.))
-                            .py(px(7.))
+                            .py(px(8.))
                             .rounded(px(6.))
                             .bg(rgb(theme::FRAME))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .min_w(px(0.))
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(theme::TEXT))
-                                            .child(repo.clone()),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w(px(0.))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .text_color(rgb(theme::TEXT))
+                                                    .child(repo.clone()),
+                                            )
+                                            .when(active, |element| {
+                                                element.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(theme::SELECTION))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme::ACCENT))
+                                                        .child("当前"),
+                                                )
+                                            }),
                                     )
-                                    .when(active, |element| {
-                                        element.child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(rgb(theme::SELECTION))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme::ACCENT))
-                                                .child("当前"),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(("settings-remove-repo", index))
-                                    .flex_none()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(4.))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme::ERROR))
-                                    .cursor_pointer()
-                                    .hover(|style| style.bg(rgb(theme::HOVER)))
-                                    .child("移除")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_repo(&remove_target, cx)
-                                    })),
-                            )
+                                    .child(
+                                        div()
+                                            .id(("settings-remove-repo", index))
+                                            .flex_none()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::ERROR))
+                                            .cursor_pointer()
+                                            .hover(|style| style.bg(rgb(theme::HOVER)))
+                                            .child("移除")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_repo(&remove_target, cx)
+                                            })),
+                                    ),
+                            );
+                        if let Some(input) = dir_input {
+                            row = row.child(input);
+                        }
+                        row
                     })),
             )
             .child(self.settings_repo_input.clone())

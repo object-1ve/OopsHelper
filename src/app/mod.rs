@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, point, prelude::*, px};
+use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, Subscription, point, prelude::*, px};
 use serde::{Deserialize, Serialize};
 
 use crate::github::{self, FetchResult, Issue};
@@ -305,6 +305,8 @@ pub struct OopsHelper {
     filter_input: Entity<TextInput>,
     repo_dir_input: Entity<TextInput>,
     settings_repo_input: Entity<TextInput>,
+    /// Per-repo local path inputs shown in Settings → 仓库, keyed by `owner/repo`.
+    settings_dir_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     env_token: Option<String>,
     saved_token: Option<String>,
     settings_open: bool,
@@ -416,6 +418,7 @@ impl OopsHelper {
             filter_input,
             repo_dir_input,
             settings_repo_input,
+            settings_dir_inputs: HashMap::new(),
             env_token,
             saved_token,
             settings_open: false,

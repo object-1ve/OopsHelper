@@ -1,4 +1,4 @@
-use super::persistence::{parse_persisted_runs, validate_local_repo};
+use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
     tail_lines,
@@ -344,6 +344,23 @@ fn repo_dirs_normalize_and_migrate_legacy_dir() {
         dirs.get("object-1ve/OopsEditor").map(String::as_str),
         Some("D:\\new")
     );
+}
+
+#[test]
+fn set_repo_dir_trims_updates_and_removes_blank_entries() {
+    let mut dirs = std::collections::HashMap::new();
+    set_repo_dir(&mut dirs, "object-1ve/OopsEditor", " D:\\oops_try\\OopsEditor ");
+    assert_eq!(
+        dirs.get("object-1ve/OopsEditor").map(String::as_str),
+        Some("D:\\oops_try\\OopsEditor")
+    );
+    set_repo_dir(&mut dirs, "object-1ve/OopsEditor", "D:\\new");
+    assert_eq!(
+        dirs.get("object-1ve/OopsEditor").map(String::as_str),
+        Some("D:\\new")
+    );
+    set_repo_dir(&mut dirs, "object-1ve/OopsEditor", "   ");
+    assert!(dirs.is_empty());
 }
 
 #[test]
