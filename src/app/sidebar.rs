@@ -4,8 +4,9 @@ use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 
 use super::widgets::{
     field_label, format_duration_compact, parse_hex_color, run_status_style, short_date, state_dot,
+    status_chip,
 };
-use super::{OopsHelper, StateFilter};
+use super::{OopsHelper, RunEntry, StateFilter};
 use crate::omp::RunStatus;
 use crate::theme;
 
@@ -417,6 +418,7 @@ impl OopsHelper {
                         }
                         None => String::new(),
                     };
+                    let status_hints = issue_status_hints(&issue.state, run_entry);
 
                     div()
                         .id(format!("issue-row-{issue_number}"))
@@ -526,6 +528,19 @@ impl OopsHelper {
                                     )
                                 }),
                         )
+                        .when(!status_hints.is_empty(), move |element| {
+                            element.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .pl(px(16.))
+                                    .children(status_hints.into_iter().map(|(label, color)| {
+                                        status_chip(label, color)
+                                    })),
+                            )
+                        })
                 }),
             )
         };
@@ -758,4 +773,34 @@ impl OopsHelper {
                     }),
             )
     }
+}
+
+/// Status hints shown on a sidebar issue row: publish lifecycle and closure.
+pub(super) fn issue_status_hints(
+    issue_state: &str,
+    run: Option<&RunEntry>,
+) -> Vec<(&'static str, u32)> {
+    let mut hints = Vec::new();
+    let mut closed = false;
+    if let Some(entry) = run {
+        if entry.publishing {
+            hints.push(("发布中", theme::ACCENT));
+        } else if entry.publish_error.is_some() {
+            hints.push(("发布失败", theme::ERROR));
+        } else if OopsHelper::run_publishable(entry) {
+            hints.push(("待发布", theme::PAUSED));
+        }
+        if entry.publish_base.is_some()
+            || entry.publish_commit.is_some()
+            || entry.publish_tag.is_some()
+            || entry.comment_url.is_some()
+        {
+            hints.push(("已合并主分支", theme::OPEN));
+        }
+        closed = entry.closed_at.is_some();
+    }
+    if closed || issue_state == "closed" {
+        hints.push(("已关闭", theme::CLOSED));
+    }
+    hints
 }

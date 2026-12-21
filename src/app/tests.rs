@@ -2,12 +2,14 @@ use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo
 use super::poll::{
     is_rate_limit_error, merge_poll_issues, poll_interval_secs, poll_since,
 };
+use super::sidebar::issue_status_hints;
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
 };
 use super::*;
 use crate::forge::{Issue, IssueNumber, Label, User};
 use crate::omp::RunStatus;
+use crate::theme;
 
 fn sample_issue() -> Issue {
     Issue {
@@ -198,6 +200,55 @@ fn persisted_active_runs_become_paused_on_restart() {
     );
     assert_eq!(loaded[1].2.status, RunStatus::Done);
     assert!(parse_persisted_runs("not json").is_empty());
+}
+
+#[test]
+fn sidebar_issue_status_hints_cover_publish_and_close_states() {
+    assert!(issue_status_hints("open", None).is_empty());
+    assert_eq!(
+        issue_status_hints("closed", None),
+        vec![("已关闭", theme::CLOSED)]
+    );
+
+    let mut entry = RunEntry::queued(sample_issue(), std::path::PathBuf::from("D:/repo"));
+    assert!(issue_status_hints("open", Some(&entry)).is_empty());
+
+    entry.status = RunStatus::Done;
+    assert_eq!(
+        issue_status_hints("open", Some(&entry)),
+        vec![("待发布", theme::PAUSED)]
+    );
+
+    entry.publishing = true;
+    assert_eq!(
+        issue_status_hints("open", Some(&entry)),
+        vec![("发布中", theme::ACCENT)]
+    );
+
+    entry.publishing = false;
+    entry.publish_error = Some("push failed".into());
+    assert_eq!(
+        issue_status_hints("open", Some(&entry)),
+        vec![("发布失败", theme::ERROR)]
+    );
+
+    entry.publish_error = None;
+    entry.publish_base = Some("main".into());
+    entry.publish_commit = Some("abc1234".into());
+    entry.comment_url = Some("https://github.com/o/r/issues/42#issuecomment-1".into());
+    assert_eq!(
+        issue_status_hints("open", Some(&entry)),
+        vec![("已合并主分支", theme::OPEN)]
+    );
+
+    entry.closed_at = Some("10:06:01".into());
+    assert_eq!(
+        issue_status_hints("closed", Some(&entry)),
+        vec![
+            ("已合并主分支", theme::OPEN),
+            ("已关闭", theme::CLOSED),
+        ]
+    );
 }
 
 #[test]

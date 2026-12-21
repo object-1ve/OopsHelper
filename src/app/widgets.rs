@@ -165,6 +165,20 @@ pub(super) fn breathing_dot() -> impl IntoElement {
         )
 }
 
+/// Compact colored status tag used in dense lists (sidebar issue rows).
+pub(super) fn status_chip(label: &'static str, color: u32) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(rgba((color << 8) | 0x1F))
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(color))
+        .child(label)
+}
+
 pub(super) fn state_badge(state: &str) -> Div {
     let (label, color) = if state == "open" {
         ("Open", theme::OPEN)
