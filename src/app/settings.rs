@@ -120,8 +120,10 @@ impl OopsHelper {
         match parse_poll_interval_secs(&raw) {
             Ok(secs) => {
                 self.poll_interval_secs = secs;
-                self.poll_failures = 0;
-                self.poll_error = None;
+                for poll in self.repo_polls.values_mut() {
+                    poll.failures = 0;
+                    poll.error = None;
+                }
                 self.settings_error = None;
                 true
             }
@@ -286,6 +288,8 @@ impl OopsHelper {
         let was_active = self.repo == repo;
         self.repos.retain(|existing| existing != repo);
         self.repo_dirs.remove(repo);
+        self.repo_polls.remove(repo);
+        self.poll_etags.retain(|(repo_key, _), _| repo_key != repo);
         self.settings_dir_inputs.remove(repo);
         if self.repos.is_empty() {
             let fallback = if was_active {
@@ -335,9 +339,11 @@ impl OopsHelper {
             }
         }
         self.poll_etags.clear();
-        self.poll_failures = 0;
-        self.poll_error = None;
-        self.poll_last_attempt = None;
+        for poll in self.repo_polls.values_mut() {
+            poll.failures = 0;
+            poll.error = None;
+            poll.last_attempt = None;
+        }
         self.save_config(cx);
         self.settings_open = false;
         cx.notify();
@@ -622,7 +628,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，可在左侧栏点击标签切换；每个仓库单独保存本地克隆路径。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，可在左侧栏点击标签切换；每个仓库单独保存本地克隆路径。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
             )
             .child(
                 div()
@@ -750,7 +756,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取当前仓库 issue；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会指数退避。"),
+                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取所有已配置仓库的 issue（当前仓库按左侧状态筛选，其他仓库监听 open issue 并触发自动派发）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会指数退避。"),
             )
             .child(
                 div()

@@ -1,11 +1,12 @@
 //! omp run queue: dispatch, auto-dispatch/resume, polling, stop, pause and
 //! graceful shutdown.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Window};
 
-use super::persistence::artifact_paths;
+use super::persistence::{artifact_paths, validate_local_repo};
 use super::{OopsHelper, RunEntry};
 use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::{self, RunControl, RunStatus};
@@ -26,6 +27,20 @@ pub(super) fn enqueue_ordered(
         .position(|queued| queued.0 == key.0 && queued.1 > key.1)
         .unwrap_or(queue.len());
     queue.insert(position, key);
+}
+
+/// Open issues without an existing run, ordered by issue number ascending.
+pub(super) fn pending_open_issues(
+    issues: &[Issue],
+    has_run: impl Fn(&IssueNumber) -> bool,
+) -> Vec<Issue> {
+    let mut candidates: Vec<Issue> = issues
+        .iter()
+        .filter(|issue| issue.state == "open" && !has_run(&issue.number))
+        .cloned()
+        .collect();
+    candidates.sort_by(|a, b| a.number.cmp(&b.number));
+    candidates
 }
 
 impl OopsHelper {
@@ -148,41 +163,73 @@ impl OopsHelper {
         cx.notify();
     }
 
-    /// Enqueue every currently loaded open issue that has no run yet (auto-dispatch mode).
+    /// Enqueue every loaded open issue that has no run yet across all
+    /// configured repositories (auto-dispatch mode).
     pub(super) fn auto_dispatch_pending(&mut self, cx: &mut Context<Self>) {
         if !self.auto_dispatch || self.shutting_down {
             return;
         }
-        let repo_dir = match self.current_repo_dir(cx) {
-            Ok(dir) => dir,
-            Err(message) => {
-                self.dispatch_error = Some(format!("自动派发已暂停：{message}"));
-                return;
-            }
-        };
-        let repo = self.repo.clone();
-        let mut candidates: Vec<Issue> = self
-            .issues
-            .iter()
-            .filter(|issue| issue.state == "open")
-            .cloned()
-            .collect();
-        candidates.sort_by(|a, b| a.number.cmp(&b.number));
-        let mut added = 0usize;
-        for issue in candidates {
-            let key = (repo.clone(), issue.number.clone());
-            if self.runs.contains_key(&key) {
+        let active_repo = self.repo.clone();
+        let active_dir = self.current_repo_dir(cx);
+        let mut targets: Vec<(String, Vec<Issue>, Result<PathBuf, String>)> = vec![(
+            active_repo.clone(),
+            self.issues.clone(),
+            active_dir,
+        )];
+        for repo in &self.repos {
+            if repo == &active_repo {
                 continue;
             }
-            self.runs
-                .insert(key.clone(), RunEntry::queued(issue, repo_dir.clone()));
-            enqueue_ordered(&mut self.queue, key);
-            added += 1;
+            let Some(poll) = self.repo_polls.get(repo) else {
+                continue;
+            };
+            if poll.issues.is_empty() {
+                continue;
+            }
+            let dir = match self.repo_dirs.get(repo).map(String::as_str) {
+                Some(raw) if !raw.trim().is_empty() => validate_local_repo(raw),
+                _ => Err("请先在设置中填写该仓库的本地仓库路径（Git 仓库根目录）".to_string()),
+            };
+            targets.push((repo.clone(), poll.issues.clone(), dir));
+        }
+        let mut added = 0usize;
+        let mut dispatch_error = None;
+        for (repo, issues, dir) in targets {
+            let candidates = pending_open_issues(&issues, |number| {
+                self.runs.contains_key(&(repo.clone(), number.clone()))
+            });
+            let repo_dir = match dir {
+                Ok(dir) => dir,
+                Err(message) => {
+                    if !candidates.is_empty() {
+                        dispatch_error = Some(if repo == active_repo {
+                            format!("自动派发已暂停：{message}")
+                        } else {
+                            format!("自动派发已暂停（{repo}）：{message}")
+                        });
+                    }
+                    continue;
+                }
+            };
+            for issue in candidates {
+                let key = (repo.clone(), issue.number.clone());
+                if self.runs.contains_key(&key) {
+                    continue;
+                }
+                self.runs
+                    .insert(key.clone(), RunEntry::queued(issue, repo_dir.clone()));
+                enqueue_ordered(&mut self.queue, key);
+                added += 1;
+            }
         }
         if added > 0 {
             self.dispatch_error = None;
             self.persist_runs(true);
             self.pump_queue(cx);
+        }
+        if let Some(error) = dispatch_error {
+            self.dispatch_error = Some(error);
+            cx.notify();
         }
     }
 

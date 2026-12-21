@@ -315,6 +315,17 @@ impl RunEntry {
     }
 }
 
+/// Per-repository polling state. Non-active repos keep their latest polled
+/// issues here; the active repo's issues live in `OopsHelper::issues`.
+#[derive(Default)]
+struct RepoPoll {
+    issues: Vec<Issue>,
+    last_attempt: Option<Instant>,
+    failures: u32,
+    error: Option<String>,
+    generation: u64,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PublishAction {
     Publish { close: bool },
@@ -368,12 +379,9 @@ pub struct OopsHelper {
     auto_release_last_attempt: Option<Instant>,
     auto_release_error: Option<String>,
     window_active: bool,
-    poll_generation: u64,
-    poll_in_flight: bool,
-    poll_failures: u32,
-    poll_last_attempt: Option<Instant>,
+    poll_in_flight_repo: Option<String>,
     poll_etags: HashMap<(String, String), String>,
-    poll_error: Option<String>,
+    repo_polls: HashMap<String, RepoPoll>,
     shutting_down: bool,
     allow_close: bool,
     window_handle: Option<AnyWindowHandle>,
@@ -558,12 +566,9 @@ impl OopsHelper {
             auto_release_last_attempt: None,
             auto_release_error: None,
             window_active: true,
-            poll_generation: 0,
-            poll_in_flight: false,
-            poll_failures: 0,
-            poll_last_attempt: None,
+            poll_in_flight_repo: None,
             poll_etags: HashMap::new(),
-            poll_error: None,
+            repo_polls: HashMap::new(),
             shutting_down: false,
             allow_close: false,
             window_handle: None,
@@ -648,8 +653,14 @@ impl OopsHelper {
         let etag_key = (repo.clone(), state.clone());
 
         if repo != self.repo {
-            // Persist the previous repo's local directory before swapping inputs.
+            // Persist the previous repo's local directory and issues before swapping.
             self.remember_repo_dir(cx);
+            if !self.issues.is_empty() {
+                self.repo_polls
+                    .entry(self.repo.clone())
+                    .or_default()
+                    .issues = std::mem::take(&mut self.issues);
+            }
             let next_dir = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
             self.repo_dir_input
                 .update(cx, |input, cx| input.set_content(next_dir, cx));
@@ -662,6 +673,18 @@ impl OopsHelper {
         self.save_config(cx);
         self.issues.clear();
         self.selected_id = None;
+        // Show a previously polled repo's cached issues while the fresh page loads.
+        let cached = self
+            .repo_polls
+            .get_mut(&repo)
+            .map(|poll| std::mem::take(&mut poll.issues))
+            .unwrap_or_default();
+        if !cached.is_empty() {
+            self.issues = cached;
+            self.issues
+                .retain(|issue| poll::issue_matches_state(issue, &state));
+            self.selected_id = self.issues.first().map(|issue| issue.id);
+        }
         self.error = None;
         self.dispatch_error = None;
         self.publish_confirm = None;
@@ -670,10 +693,11 @@ impl OopsHelper {
         self.has_more = false;
         self.page = 1;
         self.poll_etags.remove(&etag_key);
-        self.poll_generation = self.poll_generation.wrapping_add(1);
-        self.poll_failures = 0;
-        self.poll_error = None;
-        self.poll_last_attempt = Some(Instant::now());
+        let poll = self.repo_polls.entry(repo.clone()).or_default();
+        poll.generation = poll.generation.wrapping_add(1);
+        poll.failures = 0;
+        poll.error = None;
+        poll.last_attempt = Some(Instant::now());
         self.list_scroll.set_offset(point(px(0.), px(0.)));
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();

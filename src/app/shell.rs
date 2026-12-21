@@ -126,12 +126,12 @@ impl OopsHelper {
                 .truncate()
                 .text_color(rgb(theme::ERROR))
                 .child(error.clone())
-        } else if let Some(error) = &self.poll_error {
+        } else if let Some(error) = self.poll_error_summary() {
             div()
                 .min_w(px(0.))
                 .truncate()
                 .text_color(rgb(theme::ERROR))
-                .child(error.clone())
+                .child(error.to_string())
         } else {
             let mut parts = Vec::new();
             if let Some((repo, number)) = &self.active_run {
@@ -146,8 +146,13 @@ impl OopsHelper {
                 parts.push("自动发版 ON".to_string());
             }
             if let Some(countdown) = self.poll_countdown() {
+                let scope = if self.repos.len() > 1 {
+                    format!("{} 个仓库 · ", self.repos.len())
+                } else {
+                    String::new()
+                };
                 parts.push(format!(
-                    "定时拉取 ON（间隔 {} 秒 · {countdown}）",
+                    "定时拉取 ON（{scope}间隔 {} 秒 · {countdown}）",
                     self.poll_interval_secs
                 ));
             }

@@ -82,6 +82,22 @@ pub(super) fn poll_interval_secs(
     base.saturating_mul(1u64 << exponent).min(cap).max(base)
 }
 
+/// Whether a repository is due for polling given the time since its last
+/// attempt, its consecutive failure count and the configured interval.
+pub(super) fn poll_repo_due(
+    since_last: Option<Duration>,
+    window_active: bool,
+    failures: u32,
+    interval_secs: u64,
+) -> bool {
+    match since_last {
+        None => true,
+        Some(elapsed) => {
+            elapsed >= Duration::from_secs(poll_interval_secs(window_active, failures, interval_secs))
+        }
+    }
+}
+
 /// Whole seconds remaining until the next poll, rounded up so a fresh
 /// interval starts at its full length and reaches zero only once due.
 pub(super) fn poll_remaining_secs(elapsed: Duration, interval_secs: u64) -> u64 {
@@ -199,21 +215,44 @@ impl OopsHelper {
         .detach();
     }
 
-    /// Countdown to the next scheduled poll, or `None` when auto-poll is off.
+    /// Countdown to the next scheduled poll across all monitored repos, or
+    /// `None` when auto-poll is off.
     pub(super) fn poll_countdown(&self) -> Option<String> {
         if !self.auto_poll {
             return None;
         }
-        let interval = poll_interval_secs(
-            self.window_active,
-            self.poll_failures,
-            self.poll_interval_secs,
-        );
-        let remaining = self
-            .poll_last_attempt
-            .map(|last| poll_remaining_secs(last.elapsed(), interval))
-            .unwrap_or(0);
-        Some(format_poll_countdown(remaining, self.poll_in_flight))
+        let mut remaining: Option<u64> = None;
+        for repo in &self.repos {
+            let poll = self.repo_polls.get(repo);
+            let failures = poll.map_or(0, |poll| poll.failures);
+            let interval = poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+            let secs = poll
+                .and_then(|poll| poll.last_attempt)
+                .map(|last| poll_remaining_secs(last.elapsed(), interval))
+                .unwrap_or(0);
+            remaining = Some(remaining.map_or(secs, |current| current.min(secs)));
+        }
+        Some(format_poll_countdown(
+            remaining.unwrap_or(0),
+            self.poll_in_flight_repo.is_some(),
+        ))
+    }
+
+    /// Latest polling error to surface in the status bar: the active repo
+    /// first, then any other monitored repo in key order.
+    pub(super) fn poll_error_summary(&self) -> Option<&str> {
+        if let Some(error) = self
+            .repo_polls
+            .get(&self.repo)
+            .and_then(|poll| poll.error.as_deref())
+        {
+            return Some(error);
+        }
+        let mut repos: Vec<&String> = self.repo_polls.keys().collect();
+        repos.sort();
+        repos
+            .into_iter()
+            .find_map(|repo| self.repo_polls.get(repo).and_then(|poll| poll.error.as_deref()))
     }
 
     fn poll_due(&mut self) -> Option<PollRequest> {
@@ -221,32 +260,64 @@ impl OopsHelper {
             || self.shutting_down
             || self.loading
             || self.loading_more
-            || self.poll_in_flight
+            || self.poll_in_flight_repo.is_some()
         {
             return None;
         }
-        let interval = poll_interval_secs(
-            self.window_active,
-            self.poll_failures,
-            self.poll_interval_secs,
-        );
-        if let Some(last) = self.poll_last_attempt {
-            if last.elapsed() < Duration::from_secs(interval) {
-                return None;
+        let now = Instant::now();
+        let mut selected: Option<(String, Option<Instant>)> = None;
+        for repo in &self.repos {
+            let Some(repo) = forge::normalize_repo(repo) else {
+                continue;
+            };
+            let poll = self.repo_polls.get(&repo);
+            let failures = poll.map_or(0, |poll| poll.failures);
+            let last = poll.and_then(|poll| poll.last_attempt);
+            let since_last = last.map(|at| now.saturating_duration_since(at));
+            if !poll_repo_due(
+                since_last,
+                self.window_active,
+                failures,
+                self.poll_interval_secs,
+            ) {
+                continue;
+            }
+            let replace = match &selected {
+                None => true,
+                Some((_, current)) => match (last, current) {
+                    (None, Some(_)) => true,
+                    (Some(_), None) | (None, None) => false,
+                    (Some(a), Some(b)) => a < *b,
+                },
+            };
+            if replace {
+                selected = Some((repo, last));
             }
         }
-        let repo = forge::normalize_repo(&self.repo)?;
-        let state = self.state_filter.query().to_string();
-        let since = poll_since(&self.issues);
-        let etag = self
-            .poll_etags
-            .get(&(repo.clone(), state.clone()))
-            .cloned();
+        let (repo, _) = selected?;
+        let state = if repo == self.repo {
+            self.state_filter.query().to_string()
+        } else {
+            "open".to_string()
+        };
+        let since = if repo == self.repo {
+            poll_since(&self.issues)
+        } else {
+            poll_since(
+                self.repo_polls
+                    .get(&repo)
+                    .map(|poll| poll.issues.as_slice())
+                    .unwrap_or(&[]),
+            )
+        };
+        let etag = self.poll_etags.get(&(repo.clone(), state.clone())).cloned();
         let token = self.current_token_for(&repo);
-        self.poll_last_attempt = Some(Instant::now());
-        self.poll_in_flight = true;
+        let poll = self.repo_polls.entry(repo.clone()).or_default();
+        let generation = poll.generation;
+        poll.last_attempt = Some(now);
+        self.poll_in_flight_repo = Some(repo.clone());
         Some(PollRequest {
-            generation: self.poll_generation,
+            generation,
             repo,
             state,
             since,
@@ -261,62 +332,86 @@ impl OopsHelper {
         result: Result<FetchResult, String>,
         cx: &mut Context<Self>,
     ) {
-        self.poll_in_flight = false;
-        if request.generation != self.poll_generation
-            || request.repo != self.repo
-            || request.state.as_str() != self.state_filter.query()
-        {
+        self.poll_in_flight_repo = None;
+        let current_generation = self
+            .repo_polls
+            .get(&request.repo)
+            .map_or(0, |poll| poll.generation);
+        if request.generation != current_generation || !self.repos.contains(&request.repo) {
+            return;
+        }
+        let active = request.repo == self.repo;
+        if active && request.state != self.state_filter.query() {
             return;
         }
         match result {
             Ok(data) => {
-                self.poll_failures = 0;
-                self.poll_error = None;
-                self.error = None;
+                if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
+                    poll.failures = 0;
+                    poll.error = None;
+                }
                 if let Some(etag) = data.etag.clone() {
                     self.poll_etags
                         .insert((request.repo.clone(), request.state.clone()), etag);
                 }
-                if data.not_modified {
-                    self.last_loaded = Some(now_hms());
-                } else if data.has_more {
-                    // More than one page changed since the last poll: the
-                    // response is the new page 1, so reset pagination.
-                    self.issues = data.issues;
-                    self.page = 1;
-                    self.has_more = true;
-                    self.merge_persisted_issues();
-                    if !self
-                        .issues
-                        .iter()
-                        .any(|issue| Some(issue.id) == self.selected_id)
-                    {
-                        self.selected_id = self.issues.first().map(|issue| issue.id);
+                if active {
+                    self.error = None;
+                    if data.not_modified {
+                        self.last_loaded = Some(now_hms());
+                    } else if data.has_more {
+                        // More than one page changed since the last poll: the
+                        // response is the new page 1, so reset pagination.
+                        self.issues = data.issues;
+                        self.page = 1;
+                        self.has_more = true;
+                        self.merge_persisted_issues();
+                        if !self
+                            .issues
+                            .iter()
+                            .any(|issue| Some(issue.id) == self.selected_id)
+                        {
+                            self.selected_id = self.issues.first().map(|issue| issue.id);
+                        }
+                        self.last_loaded = Some(now_hms());
+                        self.auto_dispatch_pending(cx);
+                    } else {
+                        merge_poll_issues(&mut self.issues, data.issues, &request.state);
+                        self.merge_persisted_issues();
+                        if !self
+                            .issues
+                            .iter()
+                            .any(|issue| Some(issue.id) == self.selected_id)
+                        {
+                            self.selected_id = self.issues.first().map(|issue| issue.id);
+                        }
+                        self.last_loaded = Some(now_hms());
+                        self.auto_dispatch_pending(cx);
                     }
-                    self.last_loaded = Some(now_hms());
-                    self.auto_dispatch_pending(cx);
-                } else {
-                    merge_poll_issues(&mut self.issues, data.issues, &request.state);
-                    self.merge_persisted_issues();
-                    if !self
-                        .issues
-                        .iter()
-                        .any(|issue| Some(issue.id) == self.selected_id)
-                    {
-                        self.selected_id = self.issues.first().map(|issue| issue.id);
+                } else if !data.not_modified {
+                    let poll = self.repo_polls.entry(request.repo.clone()).or_default();
+                    if data.has_more {
+                        poll.issues = data.issues;
+                    } else {
+                        merge_poll_issues(&mut poll.issues, data.issues, &request.state);
                     }
-                    self.last_loaded = Some(now_hms());
                     self.auto_dispatch_pending(cx);
                 }
                 cx.notify();
             }
             Err(err) => {
-                self.poll_failures = self.poll_failures.saturating_add(1);
-                if is_rate_limit_error(&err) {
-                    self.poll_failures = self.poll_failures.max(POLL_RATE_LIMIT_FAILURES);
+                let message = if active {
+                    format!("定时拉取失败：{err}")
+                } else {
+                    format!("定时拉取失败（{}）：{err}", request.repo)
+                };
+                if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
+                    poll.failures = poll.failures.saturating_add(1);
+                    if is_rate_limit_error(&err) {
+                        poll.failures = poll.failures.max(POLL_RATE_LIMIT_FAILURES);
+                    }
+                    poll.error = Some(message);
                 }
-                self.poll_error = Some(format!("定时拉取失败：{err}"));
-                if self.issues.is_empty() {
+                if active && self.issues.is_empty() {
                     self.error = Some(err);
                 }
                 cx.notify();
@@ -326,12 +421,14 @@ impl OopsHelper {
 
     pub(super) fn toggle_auto_poll(&mut self, cx: &mut Context<Self>) {
         self.auto_poll = !self.auto_poll;
-        self.poll_failures = 0;
-        self.poll_error = None;
-        if self.auto_poll {
-            self.poll_last_attempt = None;
-        } else {
-            self.poll_generation = self.poll_generation.wrapping_add(1);
+        for poll in self.repo_polls.values_mut() {
+            poll.failures = 0;
+            poll.error = None;
+            if self.auto_poll {
+                poll.last_attempt = None;
+            } else {
+                poll.generation = poll.generation.wrapping_add(1);
+            }
         }
         self.save_config(cx);
         cx.notify();
@@ -343,12 +440,21 @@ impl OopsHelper {
             return;
         }
         self.window_active = active;
-        if active && self.auto_poll && self.poll_failures == 0 && !self.shutting_down {
-            let stale = self.poll_last_attempt.map_or(true, |last| {
-                last.elapsed() >= Duration::from_secs(self.poll_interval_secs)
-            });
-            if stale {
-                self.poll_last_attempt = None;
+        if active && self.auto_poll && !self.shutting_down {
+            let interval = self.poll_interval_secs;
+            for repo in self.repos.clone() {
+                let Some(poll) = self.repo_polls.get_mut(&repo) else {
+                    continue;
+                };
+                if poll.failures != 0 {
+                    continue;
+                }
+                let stale = poll.last_attempt.map_or(true, |last| {
+                    poll_repo_due(Some(last.elapsed()), true, 0, interval)
+                });
+                if stale {
+                    poll.last_attempt = None;
+                }
             }
         }
         cx.notify();

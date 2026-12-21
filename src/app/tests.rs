@@ -1,7 +1,7 @@
 use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
 use super::poll::{
     clamp_poll_interval_secs, format_poll_countdown, is_rate_limit_error, merge_poll_issues,
-    parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_since,
+    parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_repo_due, poll_since,
 };
 use super::release::{
     normalize_release_interval_secs, normalize_release_min_commits, parse_release_interval_secs,
@@ -508,6 +508,20 @@ fn poll_interval_uses_configured_seconds_and_clamps_range() {
 }
 
 #[test]
+fn poll_repo_due_handles_never_polled_backoff_and_background() {
+    use std::time::Duration;
+    assert!(poll_repo_due(None, true, 0, 60));
+    assert!(!poll_repo_due(Some(Duration::from_secs(59)), true, 0, 60));
+    assert!(poll_repo_due(Some(Duration::from_secs(60)), true, 0, 60));
+    // Background cadence slows to 5×.
+    assert!(!poll_repo_due(Some(Duration::from_secs(299)), false, 0, 60));
+    assert!(poll_repo_due(Some(Duration::from_secs(300)), false, 0, 60));
+    // Failures back off independently per repo.
+    assert!(!poll_repo_due(Some(Duration::from_secs(60)), true, 1, 60));
+    assert!(poll_repo_due(Some(Duration::from_secs(120)), true, 1, 60));
+}
+
+#[test]
 fn poll_interval_input_parses_seconds_and_rejects_invalid_values() {
     assert_eq!(parse_poll_interval_secs(" 120 "), Ok(120));
     assert_eq!(parse_poll_interval_secs("10"), Ok(10));
@@ -609,6 +623,26 @@ fn issue_numbers_order_numerically_with_alphanumeric_last() {
     assert_eq!(
         numbers.iter().map(IssueNumber::as_str).collect::<Vec<_>>(),
         vec!["1", "2", "10", "12", "I10", "I2"]
+    );
+}
+
+#[test]
+fn pending_open_issues_filters_closed_and_existing_runs_and_sorts() {
+    use super::runs::pending_open_issues;
+    let mut issues = vec![
+        issue_with(10, "open", "2026-01-02T00:00:00Z"),
+        issue_with(2, "closed", "2026-01-02T00:00:00Z"),
+        issue_with(3, "open", "2026-01-02T00:00:00Z"),
+        issue_with(1, "open", "2026-01-02T00:00:00Z"),
+    ];
+    issues.push(issue_with(7, "open", "2026-01-02T00:00:00Z"));
+    let pending = pending_open_issues(&issues, |number| number.as_str() == "3");
+    assert_eq!(
+        pending
+            .iter()
+            .map(|issue| issue.number.as_str())
+            .collect::<Vec<_>>(),
+        vec!["1", "7", "10"]
     );
 }
 
