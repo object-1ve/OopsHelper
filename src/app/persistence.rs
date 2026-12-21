@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::Context;
+use gpui::{Context, ScrollHandle};
 
 use super::{OopsHelper, PersistedRun, PersistedRuns, RunEntry, SavedConfig};
 use crate::forge::{Issue, IssueNumber, Platform};
@@ -87,6 +87,7 @@ pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, IssueNumber, RunE
                 elapsed_secs,
                 active_since: None,
                 log_path: run.log_path.map(PathBuf::from),
+                scroll: ScrollHandle::new(),
                 control: None,
                 publish_base: run.publish_base,
                 publish_commit: run.publish_commit,

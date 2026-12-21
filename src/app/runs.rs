@@ -332,7 +332,13 @@ impl OopsHelper {
                             changed = true;
                         }
                         if entry.output != snapshot.output {
+                            let follow = entry.status == RunStatus::Running
+                                && entry.scroll.max_offset().y - (-entry.scroll.offset().y)
+                                    <= gpui::px(24.);
                             entry.output = snapshot.output.clone();
+                            if follow && next_status == RunStatus::Running {
+                                entry.scroll.scroll_to_bottom();
+                            }
                             changed = true;
                         }
                         if !snapshot.final_answer.is_empty()

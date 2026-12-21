@@ -2,10 +2,14 @@
 
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
+use super::markdown::{
+    MAX_SESSION_LINES, parse_session_output, render_markdown, render_session_items,
+    strip_trailing_answer,
+};
 use super::runs::is_resumable;
 use super::widgets::{
     format_duration, parse_hex_color, readable_label_color, run_status_style, short_date,
-    short_hash, state_badge, tail_lines,
+    short_hash, state_badge,
 };
 use super::{OopsHelper, PublishAction};
 use crate::forge::{Issue, Platform};
@@ -77,6 +81,7 @@ impl OopsHelper {
         card = card.child(header);
 
         if let Some(entry) = run {
+            let mut md_id = 0u64;
             let mut parts = vec![format!("分支 oopshelper/issue-{}", issue.number)];
             if entry.status == RunStatus::Queued {
                 parts.push("排队等待本地 omp".to_string());
@@ -144,8 +149,41 @@ impl OopsHelper {
                 );
             }
 
-            let lines = tail_lines(&entry.output, 12);
-            if lines.is_empty() {
+            let summary = entry.final_answer.trim();
+            if !entry.status.is_active() && !summary.is_empty() {
+                let label = if entry.status == RunStatus::Done {
+                    "修复总结"
+                } else {
+                    "最近回复"
+                };
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.))
+                                .p(px(12.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::FRAME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_SOFT))
+                                .child(render_markdown(summary, &mut md_id, 12.5, 20.0)),
+                        ),
+                );
+            }
+
+            let transcript = parse_session_output(&entry.output, MAX_SESSION_LINES);
+            if transcript.items.is_empty() {
                 let placeholder = match entry.status {
                     RunStatus::Queued => "等待队列执行…",
                     RunStatus::Paused => "omp 会话已暂停，点击「继续修复」恢复同一会话。",
@@ -165,23 +203,58 @@ impl OopsHelper {
                         .child(placeholder),
                 );
             } else {
-                card = card.child(
-                    div()
-                        .w_full()
+                let mut items = transcript.items.clone();
+                if !entry.status.is_active() {
+                    strip_trailing_answer(&mut items, summary);
+                }
+                if !items.is_empty() {
+                    let mut header = div()
                         .flex()
-                        .flex_col()
-                        .gap(px(1.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme::FRAME))
-                        .border_1()
-                        .border_color(rgb(theme::BORDER_SOFT))
-                        .font_family("Consolas")
-                        .text_size(px(11.))
-                        .line_height(px(17.))
-                        .text_color(rgb(theme::TEXT))
-                        .children(lines.into_iter().map(|line| div().w_full().child(line))),
-                );
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("OMP 会话记录"),
+                        );
+                    if transcript.truncated {
+                        header = header.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child(format!(
+                                    "仅显示最近 {} 行 / 共 {} 行",
+                                    MAX_SESSION_LINES, transcript.total_lines
+                                )),
+                        );
+                    }
+                    card = card.child(header).child(
+                        div()
+                            .id(format!("omp-session-scroll-{}", issue.number))
+                            .w_full()
+                            .max_h(px(260.))
+                            .overflow_y_scroll()
+                            .track_scroll(&entry.scroll)
+                            .scrollbar_width(px(8.))
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme::FRAME))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_SOFT))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .children(render_session_items(&items, &mut md_id)),
+                            ),
+                    );
+                }
             }
             if let Some(log_path) = &entry.log_path {
                 card = card.child(
@@ -261,47 +334,38 @@ impl OopsHelper {
                             )),
                     );
 
-                    let summary = entry.final_answer.trim();
-                    let preview_lines: Vec<String> = if summary.is_empty() {
-                        vec!["（omp 未返回文本总结，发布时将使用默认说明）".to_string()]
+                    if summary.is_empty() {
+                        card = card.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.))
+                                .p(px(10.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme::FRAME))
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_SOFT))
+                                .text_size(px(11.))
+                                .line_height(px(17.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .child("回复内容预览（发布时自动补全 commit / tag）"),
+                                )
+                                .child("（omp 未返回文本总结，发布时将使用默认说明）"),
+                        );
                     } else {
-                        summary
-                            .lines()
-                            .take(8)
-                            .map(|line| {
-                                if line.chars().count() > 200 {
-                                    let mut clipped: String = line.chars().take(200).collect();
-                                    clipped.push('…');
-                                    clipped
-                                } else {
-                                    line.to_string()
-                                }
-                            })
-                            .collect()
-                    };
-                    card = card.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .p(px(10.))
-                            .rounded(px(6.))
-                            .bg(rgb(theme::FRAME))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER_SOFT))
-                            .text_size(px(11.))
-                            .line_height(px(17.))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_DIM))
-                                    .child("回复内容预览（发布时自动补全 commit / tag）"),
-                            )
-                            .children(preview_lines.into_iter().map(|line| div().child(line))),
-                    );
+                        card = card.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child("发布回复会自动附带 commit / tag 与上方修复总结。"),
+                        );
+                    }
 
                     if !entry.publishing {
                         let publish_number = issue_number.clone();

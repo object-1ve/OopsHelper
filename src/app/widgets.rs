@@ -17,26 +17,6 @@ pub(super) fn short_date(iso: &str) -> String {
     }
 }
 
-pub(super) fn tail_lines(text: &str, max_lines: usize) -> Vec<String> {
-    let lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..]
-        .iter()
-        .map(|line| {
-            if line.chars().count() > 220 {
-                let mut clipped: String = line.chars().take(220).collect();
-                clipped.push('…');
-                clipped
-            } else {
-                (*line).to_string()
-            }
-        })
-        .collect()
-}
-
 pub(super) fn short_hash(hash: &str) -> String {
     hash.chars().take(7).collect()
 }

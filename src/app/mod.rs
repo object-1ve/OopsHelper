@@ -17,6 +17,7 @@
 
 mod changelog;
 mod detail;
+mod markdown;
 mod persistence;
 mod publish;
 mod runs;
@@ -223,6 +224,8 @@ struct RunEntry {
     /// Start of the live running segment; folded into `elapsed_secs` when it ends.
     active_since: Option<Instant>,
     log_path: Option<PathBuf>,
+    /// Scroll state for the omp session transcript panel.
+    scroll: ScrollHandle,
     control: Option<RunControl>,
     publish_base: Option<String>,
     publish_commit: Option<String>,
@@ -250,6 +253,7 @@ impl RunEntry {
             elapsed_secs: 0,
             active_since: None,
             log_path: None,
+            scroll: ScrollHandle::new(),
             control: None,
             publish_base: None,
             publish_commit: None,

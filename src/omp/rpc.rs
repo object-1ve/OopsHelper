@@ -100,9 +100,23 @@ fn summarize_args(args: Option<&Value>) -> String {
         .or_else(|| args.get("file_path"))
         .and_then(Value::as_str)
     {
-        path.to_string()
+        match args.get("pattern").and_then(Value::as_str) {
+            Some(pattern) if !pattern.trim().is_empty() => format!("{pattern} · {path}"),
+            _ => path.to_string(),
+        }
     } else if let Some(pattern) = args.get("pattern").and_then(Value::as_str) {
         pattern.to_string()
+    } else if let Some(input) = args.get("input").and_then(Value::as_str) {
+        input
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("@@:open")
+                    .map(str::trim)
+                    .filter(|path| !path.is_empty())
+            })
+            .map(str::to_string)
+            .unwrap_or_else(|| input.lines().next().unwrap_or("").to_string())
     } else {
         args.to_string()
     };

@@ -1,7 +1,6 @@
 use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
-    tail_lines,
 };
 use super::*;
 use crate::forge::{Issue, IssueNumber, Label, User};
@@ -52,19 +51,6 @@ fn light_label_colors_are_darkened_for_contrast() {
 fn short_date_keeps_only_the_date() {
     assert_eq!(short_date("2026-12-20T07:07:00Z"), "2026-12-20");
     assert_eq!(short_date(""), "");
-}
-
-#[test]
-fn tail_lines_returns_bounded_tail() {
-    let text = (0..20)
-        .map(|index| format!("line {index}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let lines = tail_lines(&text, 5);
-    assert_eq!(lines.len(), 5);
-    assert_eq!(lines[0], "line 15");
-    assert_eq!(lines[4], "line 19");
-    assert!(tail_lines("", 5).is_empty());
 }
 
 #[test]

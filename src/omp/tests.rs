@@ -200,6 +200,37 @@ fn rpc_text_and_tool_events_are_rendered() {
 }
 
 #[test]
+fn rpc_tool_summary_uses_readable_args() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "edit",
+            "args": {"input": "@@:open src/publish/mod.rs\n@@:find\nold\n@@:rep\nnew"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_start",
+            "toolName": "grep",
+            "args": {"pattern": "build_comment", "path": "src"}
+        })),
+    );
+    let output = shared.snapshot().output;
+    assert!(output.contains("[工具] edit · src/publish/mod.rs"), "{output}");
+    assert!(output.contains("[工具] grep · build_comment · src"), "{output}");
+    assert!(!output.contains("@@:find"), "{output}");
+}
+
+#[test]
 fn rpc_prompt_result_completes_or_fails_run() {
     let shared = RunShared::new(RunStatus::Running, None, None);
     let stdin = Arc::new(Mutex::new(None));
