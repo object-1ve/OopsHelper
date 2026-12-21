@@ -13,8 +13,8 @@
 - **多仓库与本地目录**：可配置并切换多个 GitHub / GitLab / Gitee 仓库，每个仓库单独保存本地克隆路径与任务记录；设置「仓库」页可直接为每个仓库填写本地代码库路径
 - **修复耗时统计**：运行中实时显示已运行时长，结束后显示总耗时，并持久化到 `runs.json`
 - **设置界面**：在标题栏右上角打开设置，采用左侧导航（Token / 仓库 / 更新 / 关于）+ 主体区域布局；GitHub / GitLab / Gitee Token 保存到本机 `config.json`（并支持 `GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN` 环境变量），支持管理仓库列表
-- **软件更新**：设置「更新」页检查并安装新版本，展示更新说明与下载进度、支持中断，SHA-256 校验后自动重启替换；启动时自动检查并在设置按钮显示提示点
--- **GitHub Actions 发版**：推送 `v*` 标签自动构建 Windows 可执行文件、便携 zip（`*-windows-x64-portable.zip`）、SHA256SUMS.txt 与 `latest.json`，创建 GitHub Release；每周定时刷新默认分支 Rust 依赖缓存
+- **软件更新**：设置「更新」页检查并安装新版本，展示更新说明与下载进度、支持中断，SHA-256 校验后退出应用静默安装 MSI 并重启；启动时自动检查并在设置按钮显示提示点
+-- **GitHub Actions 发版**：推送 `v*` 标签自动用 WiX 构建 Windows MSI 安装包（`*-windows-x64.msi`）、SHA256SUMS.txt 与 `latest.json`，创建 GitHub Release；每周定时刷新默认分支 Rust 依赖缓存
 
 ### ⚡ 改进
 

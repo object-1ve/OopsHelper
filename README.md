@@ -15,7 +15,7 @@
 - **批量发布与批量关闭**：勾选多个已修复 issue 一起发布，整批只创建一个标签；也支持批量关闭所选 issue。
 - **多仓库与本地目录**：可配置多个 GitHub / GitLab / Gitee 仓库并随时切换，每个仓库单独保存本地克隆路径与任务记录。
 - **修复耗时与日志**：运行中实时显示耗时，结束后保留总耗时并持久化；保留最近输出预览，完整日志写入本地文件。
-- **软件更新**：启动时自动检查更新，设置「更新」页可手动检查、下载、取消；下载完成后校验 SHA-256，自动重启替换可执行文件。
+- **软件更新**：启动时自动检查更新，设置「更新」页可手动检查、下载、取消；下载 MSI 并校验 SHA-256，退出应用后静默安装并重启。
 - **原生桌面体验**：GPUI 自绘标题栏与窗口按钮、设置弹窗（Token / 仓库 / 更新 / 关于）、内置更新日志、状态栏 API 配额与加载状态。
 
 ## 工作流程
@@ -43,10 +43,10 @@
 
 从 [Releases](https://github.com/object-1ve/OopsHelper/releases) 下载：
 
-- `OopsHelper-<version>-windows-x64-portable.zip`：便携版 zip，解压后直接运行 `OopsHelper.exe`；
-- `OopsHelper-<version>-windows-x64.exe`：单文件可执行程序，直接运行；
+- `OopsHelper-<version>-windows-x64.msi`：MSI 安装包，按当前用户安装到 `%LOCALAPPDATA%\Programs\OopsHelper`（无需管理员权限），创建开始菜单与桌面快捷方式；卸载保留 `%APPDATA%\OopsHelper` 中的配置与任务记录；
+- `LICENSE`：MIT + NO CLAUDE License (MITNC-1.0)；
 - `SHA256SUMS.txt`：发布资产 SHA-256 校验值；
-- `latest.json`：应用内更新清单。
+- `latest.json`：应用内更新清单（指向 MSI）。
 
 后续版本可在应用内「设置 → 更新」中检查并安装。
 
@@ -178,7 +178,7 @@ cargo build --release
 
 发布流程由 `.github/workflows/release.yml` 驱动：
 
-- 推送 `v*` 标签（如 `v0.1.2`）时：运行 `cargo test --release` → 同步版本号 → 构建 release（复用同一份 release 依赖产物）→ 打包 exe / zip → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
+- 推送 `v*` 标签（如 `v0.1.2`）时：运行 `cargo test --release` → 同步版本号 → 构建 release（复用同一份 release 依赖产物）→ 用 WiX 打包 MSI 安装包 → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
 - 推送 `master` 且改动 `Cargo.toml` / `Cargo.lock` / 工作流文件时：只运行测试与 release 构建，把依赖缓存写入默认分支供后续 tag 运行恢复（GitHub Actions 缓存不跨 tag 共享）；
 - `workflow_dispatch` 可手动构建并上传产物，但不会创建 Release；
 - 每周日自动运行 `.github/workflows/cache.yml` 刷新默认分支的 Rust 依赖缓存（`CARGO_INCREMENTAL=0`），标签构建可直接命中缓存。

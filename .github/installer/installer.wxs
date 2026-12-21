@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  OopsHelper per-user MSI installer (WiX Toolset v3).
+
+  Built by .github/workflows/release.yml:
+    candle.exe -arch x64 -dVersion=<x.y.z> -dSourceExe=<OopsHelper.exe>
+               -dSourceLicense=<LICENSE> -out dist\installer.wixobj
+               .github\installer\installer.wxs
+    light.exe -ext WixUIExtension -out dist\OopsHelper-<version>-windows-x64.msi
+              dist\installer.wixobj
+
+  Installs to %LOCALAPPDATA%\Programs\OopsHelper so the in-app updater can
+  install a new MSI without elevation. User data in %APPDATA%\OopsHelper is
+  left untouched by the uninstaller.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="OopsHelper"
+           Language="1033"
+           Codepage="1252"
+           Version="$(var.Version)"
+           Manufacturer="object-1ve"
+           UpgradeCode="E0DDC89D-2130-409F-870C-D1521B73C247">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perUser"
+             InstallPrivileges="limited"
+             Platform="x64" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of OopsHelper is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <UIRef Id="WixUI_Minimal" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsDir" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="OopsHelper">
+            <Component Id="MainExecutable" Guid="2D9231A1-428F-4B11-8380-95A973A64D12">
+              <File Id="OopsHelperExe"
+                    Name="OopsHelper.exe"
+                    Source="$(var.SourceExe)" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\OopsHelper"
+                             Name="InstallDir"
+                             Type="string"
+                             Value="[INSTALLDIR]"
+                             KeyPath="yes" />
+              <RemoveFolder Id="RemoveInstallDir"
+                            Directory="INSTALLDIR"
+                            On="uninstall" />
+              <RemoveFolder Id="RemoveProgramsDir"
+                            Directory="ProgramsDir"
+                            On="uninstall" />
+            </Component>
+            <Component Id="LicenseFile" Guid="B579CCC6-A467-47BA-9D23-3A3AF5579B3A">
+              <File Id="LicenseTxt"
+                    Name="LICENSE"
+                    Source="$(var.SourceLicense)" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\OopsHelper"
+                             Name="License"
+                             Type="integer"
+                             Value="1"
+                             KeyPath="yes" />
+            </Component>
+            <Component Id="StartMenuShortcut" Guid="0F6F83A8-77E7-4B8E-A811-EFD2F0142788">
+              <Shortcut Id="StartMenuShortcut"
+                        Directory="ApplicationProgramsFolder"
+                        Name="OopsHelper"
+                        Target="[INSTALLDIR]OopsHelper.exe"
+                        WorkingDirectory="INSTALLDIR" />
+              <RemoveFolder Id="RemoveApplicationProgramsFolder"
+                            Directory="ApplicationProgramsFolder"
+                            On="uninstall" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\OopsHelper"
+                             Name="StartMenuShortcut"
+                             Type="integer"
+                             Value="1"
+                             KeyPath="yes" />
+            </Component>
+            <Component Id="DesktopShortcut" Guid="63896148-775D-4059-A6FD-0CE0ACE6E5A7">
+              <Shortcut Id="DesktopShortcut"
+                        Directory="DesktopFolder"
+                        Name="OopsHelper"
+                        Target="[INSTALLDIR]OopsHelper.exe"
+                        WorkingDirectory="INSTALLDIR" />
+              <RegistryValue Root="HKCU"
+                             Key="Software\OopsHelper"
+                             Name="DesktopShortcut"
+                             Type="integer"
+                             Value="1"
+                             KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="OopsHelper" />
+      </Directory>
+      <Directory Id="DesktopFolder" />
+    </Directory>
+
+    <Feature Id="MainFeature" Title="OopsHelper" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="LicenseFile" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Product>
+</Wix>

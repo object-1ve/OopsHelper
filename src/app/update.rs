@@ -80,9 +80,9 @@ impl OopsHelper {
         .detach();
     }
 
-    /// Download the available update, verify its SHA-256 and start the swap
-    /// helper. Progress is polled from an atomic counter while a worker thread
-    /// streams the file.
+    /// Download the available update, verify its SHA-256 and start the MSI
+    /// install helper. Progress is polled from an atomic counter while a worker
+    /// thread streams the file.
     pub(super) fn start_update_download(&mut self, cx: &mut Context<Self>) {
         let UpdateStage::Available(info) = &self.update_stage else {
             return;
@@ -202,8 +202,8 @@ impl OopsHelper {
         cx.notify();
     }
 
-    /// Close the app so the swap helper can replace its executable. Active omp
-    /// runs are paused first; returns true when the window can close now.
+    /// Close the app so the MSI install helper can install and restart. Active
+    /// omp runs are paused first; returns true when the window can close now.
     fn quit_for_update(&mut self, cx: &mut Context<Self>) -> bool {
         self.save_config(cx);
         let has_active = self.runs.values().any(|entry| entry.status.is_active())
@@ -436,7 +436,7 @@ impl OopsHelper {
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child("下载完成后会自动校验 SHA-256 并重启应用完成替换。"),
+                            .child("下载完成后会自动校验 SHA-256，退出应用并安装新版本。"),
                     )
             }
             UpdateStage::Ready { version } => div()
@@ -454,7 +454,7 @@ impl OopsHelper {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(theme::TEXT_MUTED))
-                        .child("正在退出应用并替换为新版本…"),
+                        .child("正在退出应用并安装新版本…"),
                 ),
         }
     }

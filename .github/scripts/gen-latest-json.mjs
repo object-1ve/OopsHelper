@@ -4,13 +4,13 @@
  *
  * Usage: node .github/scripts/gen-latest-json.mjs <tag> <distDir> [notesFile]
  *   <tag>        version tag, e.g. v0.1.1
- *   <distDir>    directory containing OopsHelper-<version>-windows-x64.exe (latest.json is written here)
+ *   <distDir>    directory containing OopsHelper-<version>-windows-x64.msi (latest.json is written here)
  *   [notesFile]  optional release notes markdown included as `notes`
  *
  * The in-app updater fetches
  *   https://github.com/object-1ve/OopsHelper/releases/latest/download/latest.json
- * downloads the Windows executable listed under assets["windows-x86_64"],
- * verifies its SHA-256 and swaps it in on restart.
+ * downloads the Windows MSI installer listed under assets["windows-x86_64"],
+ * verifies its SHA-256 and installs it on restart.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -30,13 +30,13 @@ function main() {
     console.error(`非法版本号: "${rawTag}"`);
     process.exit(1);
   }
-  const exeName = `OopsHelper-${version}-windows-x64.exe`;
-  const exePath = join(distDir, exeName);
-  if (!existsSync(exePath)) {
-    console.error(`缺少更新包: ${exePath}`);
+  const msiName = `OopsHelper-${version}-windows-x64.msi`;
+  const msiPath = join(distDir, msiName);
+  if (!existsSync(msiPath)) {
+    console.error(`缺少更新包: ${msiPath}`);
     process.exit(1);
   }
-  const bytes = readFileSync(exePath);
+  const bytes = readFileSync(msiPath);
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const notes = notesFile && existsSync(notesFile) ? readFileSync(notesFile, "utf8").trim() : "";
   const latest = {
@@ -46,9 +46,9 @@ function main() {
     notes,
     assets: {
       "windows-x86_64": {
-        url: `https://github.com/${OWNER}/${REPO}/releases/download/${rawTag}/${exeName}`,
+        url: `https://github.com/${OWNER}/${REPO}/releases/download/${rawTag}/${msiName}`,
         sha256,
-        size: statSync(exePath).size,
+        size: statSync(msiPath).size,
       },
     },
   };

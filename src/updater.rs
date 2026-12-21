@@ -1,14 +1,16 @@
 //! Self-update: check the GitHub release manifest (`latest.json`), download
-//! and SHA-256 verify the new executable, then swap it in on restart.
+//! and SHA-256 verify the new MSI installer, then install it on restart.
 //!
 //! Flow:
 //! 1. `check_from_url` fetches `latest.json` published by the release workflow
 //!    and compares its version with the running binary (`CARGO_PKG_VERSION`).
 //! 2. `download_update` streams `assets["windows-x86_64"]` into
 //!    `%APPDATA%\OopsHelper\update\`, verifying size + SHA-256.
-//! 3. `spawn_apply` starts the downloaded exe with `--apply-update <pid> <target>`;
-//!    the old process exits, the helper waits for it, copies itself over the
-//!    target exe and restarts it.
+//! 3. `spawn_apply` copies the current executable to
+//!    `%APPDATA%\OopsHelper\update\apply-helper.exe` and starts it with
+//!    `--apply-update <pid> <msi> <target>`; the old process exits, the helper
+//!    waits for it, runs `msiexec /i <msi> /qn /norestart`, and restarts the
+//!    installed executable.
 
 use std::collections::HashMap;
 use std::fs;
@@ -27,7 +29,7 @@ pub const DEFAULT_MANIFEST_URL: &str =
     "https://github.com/object-1ve/OopsHelper/releases/latest/download/latest.json";
 /// Platform key inside the manifest's `assets` map.
 pub const ASSET_KEY: &str = "windows-x86_64";
-/// Command-line flag used by the swap helper mode.
+/// Command-line flag used by the MSI install helper mode.
 pub const APPLY_FLAG: &str = "--apply-update";
 /// Error returned when the user cancels an in-flight download.
 pub const CANCELLED: &str = "已中断更新";
@@ -173,8 +175,8 @@ pub fn download_update(
     validate_asset(&info.asset)?;
     fs::create_dir_all(dest_dir).map_err(|err| format!("创建更新目录失败：{err}"))?;
     let safe_version = sanitize_version(&info.version);
-    let final_path = dest_dir.join(format!("OopsHelper-{safe_version}.exe"));
-    let part_path = dest_dir.join(format!("OopsHelper-{safe_version}.exe.part"));
+    let final_path = dest_dir.join(format!("OopsHelper-{safe_version}.msi"));
+    let part_path = dest_dir.join(format!("OopsHelper-{safe_version}.msi.part"));
     let _ = fs::remove_file(&part_path);
 
     let agent = build_agent(true);
@@ -310,12 +312,15 @@ pub fn cleanup_update_dir() {
     }
 }
 
-/// Arguments for the swap helper mode (`OopsHelper.exe --apply-update <pid> <target>`).
+/// Arguments for the install helper mode
+/// (`apply-helper.exe --apply-update <pid> <msi> <target>`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyArgs {
     /// Process id of the old instance to wait for (None if unknown/invalid).
     pub wait_pid: Option<u32>,
-    /// Executable path to replace and restart.
+    /// Downloaded MSI package to install.
+    pub msi: PathBuf,
+    /// Installed executable to restart after the MSI finishes.
     pub target: PathBuf,
 }
 
@@ -328,23 +333,35 @@ where
         return None;
     }
     let wait_pid = iter.next().and_then(|pid| pid.parse::<u32>().ok());
+    let msi = iter.next()?;
     let target = iter.next()?;
-    if target.trim().is_empty() {
+    if msi.trim().is_empty() || target.trim().is_empty() {
         return None;
     }
     Some(ApplyArgs {
         wait_pid,
+        msi: PathBuf::from(msi),
         target: PathBuf::from(target),
     })
 }
 
-/// Start the freshly downloaded executable in `--apply-update` mode. It waits
-/// for this process to exit, replaces the running executable and restarts it.
-pub fn spawn_apply(new_exe: &Path) -> Result<(), String> {
-    let target = std::env::current_exe().map_err(|err| format!("无法定位当前程序：{err}"))?;
+/// Copy the current executable to the update directory and start it in
+/// `--apply-update` mode. The helper waits for this process to exit, installs
+/// the MSI silently and restarts the installed executable.
+pub fn spawn_apply(msi: &Path) -> Result<(), String> {
+    let current = std::env::current_exe().map_err(|err| format!("无法定位当前程序：{err}"))?;
+    let dir = update_dir().ok_or_else(|| "无法确定更新目录（APPDATA 未设置）".to_string())?;
+    fs::create_dir_all(&dir).map_err(|err| format!("创建更新目录失败：{err}"))?;
+    let helper = dir.join("apply-helper.exe");
+    let _ = fs::remove_file(&helper);
+    fs::copy(&current, &helper).map_err(|err| format!("准备更新程序失败：{err}"))?;
     let pid = std::process::id();
-    let mut command = std::process::Command::new(new_exe);
-    command.arg(APPLY_FLAG).arg(pid.to_string()).arg(&target);
+    let mut command = std::process::Command::new(&helper);
+    command
+        .arg(APPLY_FLAG)
+        .arg(pid.to_string())
+        .arg(msi)
+        .arg(&current);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -355,25 +372,6 @@ pub fn spawn_apply(new_exe: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("启动更新程序失败：{err}"))
-}
-
-/// Copy `source` over `target`, retrying while the old executable is still
-/// locked by Windows (sharing violation) after the old process exits.
-pub fn replace_executable(source: &Path, target: &Path) -> Result<(), String> {
-    let mut last_error = String::new();
-    for _ in 0..40 {
-        match fs::copy(source, target) {
-            Ok(_) => return Ok(()),
-            Err(err) => {
-                last_error = err.to_string();
-                std::thread::sleep(Duration::from_millis(250));
-            }
-        }
-    }
-    Err(format!(
-        "替换程序失败（{}）：{last_error}",
-        target.display()
-    ))
 }
 
 #[cfg(windows)]
@@ -411,17 +409,35 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
     false
 }
 
-/// Helper mode: wait for the old instance, swap this exe over `target` and
-/// restart it. Returns an error message when the swap failed.
+/// Helper mode: wait for the old instance, install the MSI silently and
+/// restart the installed executable. Returns an error message when the
+/// installation failed.
 pub fn apply_update(args: &ApplyArgs) -> Result<(), String> {
     if let Some(pid) = args.wait_pid {
         wait_for_process_exit(pid, Duration::from_secs(30));
     }
-    let source = std::env::current_exe().map_err(|err| format!("无法定位更新程序：{err}"))?;
-    if source != args.target {
-        replace_executable(&source, &args.target)?;
+    let status = std::process::Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(&args.msi)
+        .arg("/qn")
+        .arg("/norestart")
+        .status()
+        .map_err(|err| format!("启动 MSI 安装失败：{err}"))?;
+    let code = status.code().unwrap_or(-1);
+    if code != 0 && code != 3010 {
+        return Err(format!("MSI 安装失败（退出码 {code}）"));
     }
-    let mut command = std::process::Command::new(&args.target);
+    // Prefer the MSI's fixed per-user install location so users upgrading from
+    // an older portable/single-file build restart the newly installed version.
+    let installed = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|dir| dir.join("Programs").join("OopsHelper").join("OopsHelper.exe"))
+        .filter(|path| path.exists());
+    let restart = installed.unwrap_or_else(|| args.target.clone());
+    if !restart.exists() {
+        return Err(format!("安装完成后找不到程序：{}", restart.display()));
+    }
+    let mut command = std::process::Command::new(&restart);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -544,7 +560,7 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read(&path).unwrap(), payload);
         assert_eq!(*seen.lock().unwrap(), payload.len() as u64);
-        assert_eq!(path.file_name().unwrap(), "OopsHelper-0.1.1.exe");
+        assert_eq!(path.file_name().unwrap(), "OopsHelper-0.1.1.msi");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -570,8 +586,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let err = download_update(&info, &dir, &cancel, |_| {}).unwrap_err();
         assert!(err.contains("SHA-256"));
-        assert!(!dir.join("OopsHelper-0.1.1.exe").exists());
-        assert!(!dir.join("OopsHelper-0.1.1.exe.part").exists());
+        assert!(!dir.join("OopsHelper-0.1.1.msi").exists());
+        assert!(!dir.join("OopsHelper-0.1.1.msi.part").exists());
 
         let payload = b"cancelled".to_vec();
         let base = serve_once(200, payload);
@@ -592,26 +608,30 @@ mod tests {
     }
 
     #[test]
-    fn apply_args_parse_and_replace_executable_swaps_files() {
+    fn apply_args_parse_msi_and_target() {
         let parsed = parse_apply_args(
-            ["OopsHelper.exe", "--apply-update", "1234", "C:/app/OopsHelper.exe"]
-                .into_iter()
-                .map(String::from),
+            [
+                "apply-helper.exe",
+                "--apply-update",
+                "1234",
+                "C:/updates/OopsHelper.msi",
+                "C:/app/OopsHelper.exe",
+            ]
+            .into_iter()
+            .map(String::from),
         )
         .unwrap();
         assert_eq!(parsed.wait_pid, Some(1234));
+        assert_eq!(parsed.msi, PathBuf::from("C:/updates/OopsHelper.msi"));
         assert_eq!(parsed.target, PathBuf::from("C:/app/OopsHelper.exe"));
         assert!(parse_apply_args(["OopsHelper.exe"].into_iter().map(String::from)).is_none());
-
-        let dir = std::env::temp_dir().join(format!("oopshelper-apply-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let source = dir.join("new.exe");
-        let target = dir.join("target.exe");
-        fs::write(&source, b"new-binary").unwrap();
-        fs::write(&target, b"old-binary").unwrap();
-        replace_executable(&source, &target).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new-binary");
-        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            parse_apply_args(
+                ["OopsHelper.exe", "--apply-update", "1234", "C:/updates/OopsHelper.msi"]
+                    .into_iter()
+                    .map(String::from)
+            )
+            .is_none()
+        );
     }
 }

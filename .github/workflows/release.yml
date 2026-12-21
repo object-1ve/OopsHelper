@@ -13,7 +13,7 @@
 #                              the dependency cache in the default-branch scope.
 #   workflow_dispatch        – manual build without creating a release.
 #   softprops/action-gh-release@v3 – creates the GitHub Release and uploads
-#                              the portable exe, portable zip, checksums and latest.json.
+#                              the MSI installer, LICENSE, checksums and latest.json.
 #   latest.json              – manifest consumed by the in-app updater
 #                              (Settings → 更新).
 # =============================================================================
@@ -98,7 +98,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package release assets
+      - name: Build MSI installer
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         env:
@@ -106,21 +106,49 @@ jobs:
         run: |
           $exe = "target/release/OopsHelper.exe"
           if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
-          Remove-Item -LiteralPath dist -Recurse -Force -ErrorAction SilentlyContinue
-          New-Item -ItemType Directory -Path dist, dist/portable -Force | Out-Null
-          Copy-Item -LiteralPath $exe -Destination "dist/OopsHelper-$($env:VERSION)-windows-x64.exe"
-          Copy-Item -LiteralPath $exe -Destination dist/portable/OopsHelper.exe
-          Copy-Item -LiteralPath "LICENSE" -Destination dist/portable/LICENSE
-          Copy-Item -LiteralPath "LICENSE" -Destination dist/LICENSE
+          $exeFull = (Resolve-Path -LiteralPath $exe).Path
+          $licenseFull = (Resolve-Path -LiteralPath "LICENSE").Path
 
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $portable = (Resolve-Path -LiteralPath dist/portable).Path
+          $candle = (Get-Command candle.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          $light = (Get-Command light.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+          $wixDirs = @(
+            "C:\Program Files (x86)\WiX Toolset v3.14\bin",
+            "C:\Program Files (x86)\WiX Toolset v3.11\bin",
+            "C:\Program Files\WiX Toolset v3.14\bin"
+          )
+          foreach ($dir in $wixDirs) {
+            if (-not $candle -and (Test-Path -LiteralPath (Join-Path $dir "candle.exe"))) { $candle = Join-Path $dir "candle.exe" }
+            if (-not $light -and (Test-Path -LiteralPath (Join-Path $dir "light.exe"))) { $light = Join-Path $dir "light.exe" }
+          }
+          if (-not $candle -or -not $light) {
+            choco install wixtoolset -y --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "choco install wixtoolset failed ($LASTEXITCODE)" }
+            foreach ($dir in @($wixDirs + "C:\ProgramData\chocolatey\bin")) {
+              if (-not $candle -and (Test-Path -LiteralPath (Join-Path $dir "candle.exe"))) { $candle = Join-Path $dir "candle.exe" }
+              if (-not $light -and (Test-Path -LiteralPath (Join-Path $dir "light.exe"))) { $light = Join-Path $dir "light.exe" }
+            }
+          }
+          if (-not $candle -or -not $light) { throw "WiX Toolset v3 (candle.exe/light.exe) not found" }
+
+          $versionNum = ($env:VERSION -split '[-+]')[0]
+          $parts = $versionNum -split '\.'
+          if ($parts.Count -ge 3) { $versionNum = ($parts[0..2] -join '.') }
+          if ($versionNum -notmatch '^\d+\.\d+\.\d+$') { $versionNum = "0.0.0" }
+
+          Remove-Item -LiteralPath dist -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
           $distDir = (Resolve-Path -LiteralPath dist).Path
-          $zip = Join-Path $distDir "OopsHelper-$($env:VERSION)-windows-x64-portable.zip"
-          [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $portable, $zip,
-            [System.IO.Compression.CompressionLevel]::Optimal, $false)
-          Remove-Item -LiteralPath dist/portable -Recurse -Force
+          $wxs = (Resolve-Path -LiteralPath ".github/installer/installer.wxs").Path
+          $wixobj = Join-Path $distDir "installer.wixobj"
+          $msi = Join-Path $distDir "OopsHelper-$($env:VERSION)-windows-x64.msi"
+          & $candle -arch x64 "-dVersion=$versionNum" "-dSourceExe=$exeFull" "-dSourceLicense=$licenseFull" -out $wixobj $wxs
+          if ($LASTEXITCODE -ne 0) { throw "candle failed with exit code $LASTEXITCODE" }
+          & $light -ext WixUIExtension -out $msi $wixobj
+          if ($LASTEXITCODE -ne 0) { throw "light failed with exit code $LASTEXITCODE" }
+          Remove-Item -LiteralPath $wixobj -Force
+          Remove-Item -LiteralPath ($msi -replace '\.msi$', '.wixpdb') -Force -ErrorAction SilentlyContinue
+          if (-not (Test-Path -LiteralPath $msi)) { throw "Missing $msi" }
+          Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $distDir "LICENSE")
 
           $files = Get-ChildItem -LiteralPath $distDir -File | Sort-Object Name
           $sums = foreach ($file in $files) {
@@ -168,8 +196,7 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: release_body.md
           files: |
-            dist/OopsHelper-*-windows-x64.exe
-            dist/OopsHelper-*-windows-x64-portable.zip
+            dist/OopsHelper-*-windows-x64.msi
             dist/LICENSE
             dist/SHA256SUMS.txt
             dist/latest.json
