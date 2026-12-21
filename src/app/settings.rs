@@ -1,11 +1,16 @@
 //! Settings modal: left sidebar + main area.
 //!
-//! Tabs: Token (platform token persistence), 仓库 (configured repos), 更新
-//! (software update), 关于 (version + changelog).
+//! Tabs: Token (platform token persistence), 仓库 (configured repos), 拉取
+//! (scheduled issue poll interval), 更新 (software update), 关于 (version +
+//! changelog).
 
 use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
 use super::persistence::{config_path, set_repo_dir};
+use super::poll::{
+    parse_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS, POLL_INTERVAL_MAX_SECS,
+    POLL_INTERVAL_MIN_SECS,
+};
 use super::widgets::field_label;
 use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
@@ -18,14 +23,16 @@ pub(super) enum SettingsTab {
     #[default]
     Tokens,
     Repos,
+    Polling,
     Update,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 4] = [
+    const ALL: [SettingsTab; 5] = [
         SettingsTab::Tokens,
         SettingsTab::Repos,
+        SettingsTab::Polling,
         SettingsTab::Update,
         SettingsTab::About,
     ];
@@ -34,6 +41,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "Token",
             SettingsTab::Repos => "仓库",
+            SettingsTab::Polling => "拉取",
             SettingsTab::Update => "更新",
             SettingsTab::About => "关于",
         }
@@ -43,6 +51,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "平台 Token",
             SettingsTab::Repos => "代码仓库",
+            SettingsTab::Polling => "定时拉取",
             SettingsTab::Update => "软件更新",
             SettingsTab::About => "关于 OopsHelper",
         }
@@ -52,6 +61,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "settings-tab-tokens",
             SettingsTab::Repos => "settings-tab-repos",
+            SettingsTab::Polling => "settings-tab-polling",
             SettingsTab::Update => "settings-tab-update",
             SettingsTab::About => "settings-tab-about",
         }
@@ -65,6 +75,7 @@ impl OopsHelper {
             .update(cx, |input, cx| input.set_content("", cx));
         self.remember_repo_dir(cx);
         self.sync_settings_dir_inputs(cx);
+        self.sync_poll_interval_input(cx);
         self.settings_error = None;
         self.settings_open = true;
         cx.notify();
@@ -78,7 +89,36 @@ impl OopsHelper {
         self.settings_open = false;
         self.settings_error = None;
         self.sync_token_inputs(cx);
+        self.sync_poll_interval_input(cx);
         cx.notify();
+    }
+
+    /// Reset the poll interval input to the currently saved value.
+    fn sync_poll_interval_input(&mut self, cx: &mut Context<Self>) {
+        let text = self.poll_interval_secs.to_string();
+        if self.poll_interval_input.read(cx).content() != text {
+            self.poll_interval_input
+                .update(cx, |input, cx| input.set_content(text, cx));
+        }
+    }
+
+    /// Validate and apply the poll interval input; keeps the modal open on error.
+    fn apply_poll_interval_input(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.poll_interval_input.read(cx).content().trim().to_string();
+        match parse_poll_interval_secs(&raw) {
+            Ok(secs) => {
+                self.poll_interval_secs = secs;
+                self.poll_failures = 0;
+                self.poll_error = None;
+                self.settings_error = None;
+                true
+            }
+            Err(message) => {
+                self.settings_error = Some(message);
+                cx.notify();
+                false
+            }
+        }
     }
 
     fn sync_token_inputs(&mut self, cx: &mut Context<Self>) {
@@ -203,6 +243,11 @@ impl OopsHelper {
     }
 
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.apply_poll_interval_input(cx) {
+            self.settings_tab = SettingsTab::Polling;
+            cx.notify();
+            return;
+        }
         for platform in Platform::ALL {
             let Some(input) = self.token_inputs.get(&platform).cloned() else {
                 continue;
@@ -319,11 +364,15 @@ impl OopsHelper {
         let content: Div = match self.settings_tab {
             SettingsTab::Tokens => self.render_settings_tokens(cx),
             SettingsTab::Repos => self.render_settings_repos(cx),
+            SettingsTab::Polling => self.render_settings_polling(cx),
             SettingsTab::Update => self.render_settings_update_tab(cx),
             SettingsTab::About => self.render_settings_about(cx),
         };
 
-        let footer: Div = if self.settings_tab == SettingsTab::Tokens {
+        let footer: Div = if matches!(
+            self.settings_tab,
+            SettingsTab::Tokens | SettingsTab::Polling
+        ) {
             div()
                 .flex()
                 .items_center()
@@ -602,6 +651,49 @@ impl OopsHelper {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.add_repo_from_settings(cx)
                             })),
+                    ),
+            )
+            .when(self.settings_error.is_some(), |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(self.settings_error.clone().unwrap_or_default()),
+                )
+            })
+    }
+
+    fn render_settings_polling(&self, _cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取当前仓库 issue；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会指数退避。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("拉取间隔（秒）"))
+                    .child(self.poll_interval_input.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!(
+                                "默认 {} 秒，可配置 {}–{} 秒。",
+                                DEFAULT_POLL_INTERVAL_SECS,
+                                POLL_INTERVAL_MIN_SECS,
+                                POLL_INTERVAL_MAX_SECS
+                            )),
                     ),
             )
             .when(self.settings_error.is_some(), |element| {

@@ -9,10 +9,14 @@ use super::widgets::now_hms;
 use super::{OopsHelper, PAGE_SIZE};
 use crate::forge::{self, FetchResult, Issue};
 
-/// Poll cadence while the window is focused/active.
-pub(super) const POLL_ACTIVE_SECS: u64 = 60;
-/// Poll cadence while the window is unfocused, minimized or hidden.
-pub(super) const POLL_BACKGROUND_SECS: u64 = 300;
+/// Default poll cadence while the window is focused/active.
+pub(super) const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
+/// Minimum configurable poll interval.
+pub(super) const POLL_INTERVAL_MIN_SECS: u64 = 10;
+/// Maximum configurable poll interval.
+pub(super) const POLL_INTERVAL_MAX_SECS: u64 = 3600;
+/// Background/unfocused polls slow down by this factor.
+const POLL_BACKGROUND_FACTOR: u64 = 5;
 /// How often the background loop wakes up to check whether a poll is due.
 const POLL_TICK_SECS: u64 = 5;
 /// Upper bound for exponential failure backoff.
@@ -32,22 +36,49 @@ struct PollRequest {
     token: Option<String>,
 }
 
-/// Seconds until the next poll attempt, given window focus and consecutive
-/// failures. Active windows poll faster; background windows and failures
-/// back off exponentially up to [`POLL_BACKOFF_MAX_SECS`].
-pub(super) fn poll_interval_secs(window_active: bool, failures: u32) -> u64 {
+/// Clamp a configured interval into the supported range.
+pub(super) fn clamp_poll_interval_secs(secs: u64) -> u64 {
+    secs.clamp(POLL_INTERVAL_MIN_SECS, POLL_INTERVAL_MAX_SECS)
+}
+
+/// Parse the Settings → 定时拉取 interval input (whole seconds).
+pub(super) fn parse_poll_interval_secs(text: &str) -> Result<u64, String> {
+    let secs: u64 = text.trim().parse().map_err(|_| {
+        format!(
+            "拉取间隔需为 {}–{} 之间的整数（秒）",
+            POLL_INTERVAL_MIN_SECS, POLL_INTERVAL_MAX_SECS
+        )
+    })?;
+    if !(POLL_INTERVAL_MIN_SECS..=POLL_INTERVAL_MAX_SECS).contains(&secs) {
+        return Err(format!(
+            "拉取间隔需在 {}–{} 秒之间",
+            POLL_INTERVAL_MIN_SECS, POLL_INTERVAL_MAX_SECS
+        ));
+    }
+    Ok(secs)
+}
+
+/// Seconds until the next poll attempt, given window focus, consecutive
+/// failures and the configured active interval. Active windows poll at the
+/// configured cadence; background windows poll 5× slower and failures back
+/// off exponentially up to `max(POLL_BACKOFF_MAX_SECS, base)`.
+pub(super) fn poll_interval_secs(
+    window_active: bool,
+    failures: u32,
+    interval_secs: u64,
+) -> u64 {
+    let interval = clamp_poll_interval_secs(interval_secs);
     let base = if window_active {
-        POLL_ACTIVE_SECS
+        interval
     } else {
-        POLL_BACKGROUND_SECS
+        interval.saturating_mul(POLL_BACKGROUND_FACTOR)
     };
     if failures == 0 {
         return base;
     }
     let exponent = failures.min(4);
-    base.saturating_mul(1u64 << exponent)
-        .min(POLL_BACKOFF_MAX_SECS)
-        .max(base)
+    let cap = POLL_BACKOFF_MAX_SECS.max(base);
+    base.saturating_mul(1u64 << exponent).min(cap).max(base)
 }
 
 /// Rate-limit responses get the longest backoff immediately instead of
@@ -151,7 +182,11 @@ impl OopsHelper {
         {
             return None;
         }
-        let interval = poll_interval_secs(self.window_active, self.poll_failures);
+        let interval = poll_interval_secs(
+            self.window_active,
+            self.poll_failures,
+            self.poll_interval_secs,
+        );
         if let Some(last) = self.poll_last_attempt {
             if last.elapsed() < Duration::from_secs(interval) {
                 return None;
@@ -267,9 +302,9 @@ impl OopsHelper {
         }
         self.window_active = active;
         if active && self.auto_poll && self.poll_failures == 0 && !self.shutting_down {
-            let stale = self
-                .poll_last_attempt
-                .map_or(true, |last| last.elapsed() >= Duration::from_secs(POLL_ACTIVE_SECS));
+            let stale = self.poll_last_attempt.map_or(true, |last| {
+                last.elapsed() >= Duration::from_secs(self.poll_interval_secs)
+            });
             if stale {
                 self.poll_last_attempt = None;
             }

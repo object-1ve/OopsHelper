@@ -1,6 +1,7 @@
 use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
 use super::poll::{
-    is_rate_limit_error, merge_poll_issues, poll_interval_secs, poll_since,
+    clamp_poll_interval_secs, is_rate_limit_error, merge_poll_issues, parse_poll_interval_secs,
+    poll_interval_secs, poll_since,
 };
 use super::sidebar::issue_status_hints;
 use super::widgets::{
@@ -320,6 +321,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(old.token, None);
     assert_eq!(old.repos, None);
     assert_eq!(old.auto_poll, None);
+    assert_eq!(old.poll_interval_secs, None);
 
     let mut dirs = std::collections::HashMap::new();
     dirs.insert(
@@ -331,6 +333,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
         gitlab_token: Some("glpat_test".into()),
         gitee_token: Some("gitee_test".into()),
         auto_poll: Some(true),
+        poll_interval_secs: Some(120),
         repos: Some(vec![
             "object-1ve/OopsEditor".into(),
             "object-1ve/OopsLauncher".into(),
@@ -344,6 +347,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(back.gitlab_token.as_deref(), Some("glpat_test"));
     assert_eq!(back.gitee_token.as_deref(), Some("gitee_test"));
     assert_eq!(back.auto_poll, Some(true));
+    assert_eq!(back.poll_interval_secs, Some(120));
     assert_eq!(
         back.repos,
         Some(vec![
@@ -454,15 +458,42 @@ fn issue_with(id: u64, state: &str, updated_at: &str) -> Issue {
 
 #[test]
 fn poll_interval_backs_off_and_slows_in_background() {
-    assert_eq!(poll_interval_secs(true, 0), 60);
-    assert_eq!(poll_interval_secs(false, 0), 300);
-    assert_eq!(poll_interval_secs(true, 1), 120);
-    assert_eq!(poll_interval_secs(true, 2), 240);
-    assert_eq!(poll_interval_secs(true, 3), 480);
-    assert_eq!(poll_interval_secs(true, 4), 900);
-    assert_eq!(poll_interval_secs(true, 5), 900);
-    assert_eq!(poll_interval_secs(false, 1), 600);
-    assert_eq!(poll_interval_secs(false, 2), 900);
+    assert_eq!(poll_interval_secs(true, 0, 60), 60);
+    assert_eq!(poll_interval_secs(false, 0, 60), 300);
+    assert_eq!(poll_interval_secs(true, 1, 60), 120);
+    assert_eq!(poll_interval_secs(true, 2, 60), 240);
+    assert_eq!(poll_interval_secs(true, 3, 60), 480);
+    assert_eq!(poll_interval_secs(true, 4, 60), 900);
+    assert_eq!(poll_interval_secs(true, 5, 60), 900);
+    assert_eq!(poll_interval_secs(false, 1, 60), 600);
+    assert_eq!(poll_interval_secs(false, 2, 60), 900);
+}
+
+#[test]
+fn poll_interval_uses_configured_seconds_and_clamps_range() {
+    assert_eq!(poll_interval_secs(true, 0, 30), 30);
+    assert_eq!(poll_interval_secs(false, 0, 30), 150);
+    assert_eq!(poll_interval_secs(true, 1, 30), 60);
+    assert_eq!(poll_interval_secs(true, 0, 600), 600);
+    assert_eq!(poll_interval_secs(false, 0, 600), 3000);
+    assert_eq!(poll_interval_secs(true, 4, 600), 900);
+    assert_eq!(poll_interval_secs(true, 4, 3600), 3600);
+    assert_eq!(poll_interval_secs(true, 0, 1), 10);
+    assert_eq!(poll_interval_secs(true, 0, 9999), 3600);
+    assert_eq!(clamp_poll_interval_secs(0), 10);
+    assert_eq!(clamp_poll_interval_secs(3601), 3600);
+}
+
+#[test]
+fn poll_interval_input_parses_seconds_and_rejects_invalid_values() {
+    assert_eq!(parse_poll_interval_secs(" 120 "), Ok(120));
+    assert_eq!(parse_poll_interval_secs("10"), Ok(10));
+    assert_eq!(parse_poll_interval_secs("3600"), Ok(3600));
+    assert!(parse_poll_interval_secs("9").is_err());
+    assert!(parse_poll_interval_secs("3601").is_err());
+    assert!(parse_poll_interval_secs("").is_err());
+    assert!(parse_poll_interval_secs("abc").is_err());
+    assert!(parse_poll_interval_secs("1.5").is_err());
 }
 
 #[test]

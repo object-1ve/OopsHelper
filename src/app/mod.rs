@@ -46,6 +46,7 @@ use crate::omp::{self, RunControl, RunStatus};
 use crate::updater;
 
 use self::persistence::{load_config, load_persisted_runs, validate_local_repo};
+use self::poll::{clamp_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS};
 use self::settings::SettingsTab;
 use self::update::UpdateStage;
 use self::widgets::{issue_matches, now_hms};
@@ -162,6 +163,9 @@ struct SavedConfig {
     auto_resume: Option<bool>,
     #[serde(default)]
     auto_poll: Option<bool>,
+    /// Active-window issue poll interval in seconds (10–3600, default 60).
+    #[serde(default)]
+    poll_interval_secs: Option<u64>,
     /// GitHub token saved from the settings modal (stored as plain text in config.json).
     #[serde(default)]
     token: Option<String>,
@@ -316,6 +320,7 @@ pub struct OopsHelper {
     filter_input: Entity<TextInput>,
     repo_dir_input: Entity<TextInput>,
     settings_repo_input: Entity<TextInput>,
+    poll_interval_input: Entity<TextInput>,
     /// Per-repo local path inputs shown in Settings → 仓库, keyed by repo key.
     settings_dir_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     env_tokens: HashMap<Platform, String>,
@@ -334,6 +339,7 @@ pub struct OopsHelper {
     auto_dispatch: bool,
     auto_resume: bool,
     auto_poll: bool,
+    poll_interval_secs: u64,
     window_active: bool,
     poll_generation: u64,
     poll_in_flight: bool,
@@ -445,8 +451,19 @@ impl OopsHelper {
         let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
         let auto_resume = saved.auto_resume.unwrap_or(false);
         let auto_poll = saved.auto_poll.unwrap_or(false);
+        let poll_interval_secs = saved
+            .poll_interval_secs
+            .map(clamp_poll_interval_secs)
+            .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
         let repo_dir_input = cx.new(|cx| {
             TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
+        });
+        let poll_interval_input = cx.new(|cx| {
+            TextInput::new(
+                "拉取间隔（秒）",
+                poll_interval_secs.to_string(),
+                cx,
+            )
         });
         cx.observe(&filter_input, |_, _, cx| cx.notify()).detach();
 
@@ -461,6 +478,7 @@ impl OopsHelper {
             filter_input,
             repo_dir_input,
             settings_repo_input,
+            poll_interval_input,
             settings_dir_inputs: HashMap::new(),
             env_tokens,
             saved_tokens,
@@ -477,6 +495,7 @@ impl OopsHelper {
             auto_dispatch,
             auto_resume,
             auto_poll,
+            poll_interval_secs,
             window_active: true,
             poll_generation: 0,
             poll_in_flight: false,

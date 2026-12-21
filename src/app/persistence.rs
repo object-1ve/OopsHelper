@@ -200,6 +200,7 @@ impl OopsHelper {
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
             auto_poll: Some(self.auto_poll),
+            poll_interval_secs: Some(self.poll_interval_secs),
             token: self.saved_tokens.get(&Platform::GitHub).cloned(),
             gitlab_token: self.saved_tokens.get(&Platform::GitLab).cloned(),
             gitee_token: self.saved_tokens.get(&Platform::Gitee).cloned(),

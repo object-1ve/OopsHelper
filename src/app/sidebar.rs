@@ -270,7 +270,10 @@ impl OopsHelper {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme::TEXT))
-                    .child("定时自动拉取 issue（60 秒）"),
+                    .child(format!(
+                        "定时自动拉取 issue（{} 秒）",
+                        self.poll_interval_secs
+                    )),
             );
 
         let repo_chips = div()

@@ -12,13 +12,13 @@
 - **Issue 图片附件**：自动提取正文中的 `<img src>` 与 Markdown 图片，下载后通过 RPC `prompt` 的 `images` 字段随消息发送给 omp
 - **多仓库与本地目录**：可配置并切换多个 GitHub / GitLab / Gitee 仓库，每个仓库单独保存本地克隆路径与任务记录；设置「仓库」页可直接为每个仓库填写本地代码库路径
 - **修复耗时统计**：运行中实时显示已运行时长，结束后显示总耗时，并持久化到 `runs.json`
-- **设置界面**：在标题栏右上角打开设置，采用左侧导航（Token / 仓库 / 更新 / 关于）+ 主体区域布局；GitHub / GitLab / Gitee Token 保存到本机 `config.json`（并支持 `GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN` 环境变量），支持管理仓库列表
+- **设置界面**：在标题栏右上角打开设置，采用左侧导航（Token / 仓库 / 拉取 / 更新 / 关于）+ 主体区域布局；GitHub / GitLab / Gitee Token 保存到本机 `config.json`（并支持 `GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN` 环境变量），支持管理仓库列表与定时拉取间隔
 - **软件更新**：设置「更新」页检查并安装新版本，展示更新说明与下载进度、支持中断，SHA-256 校验后退出应用静默安装 MSI 并重启；启动时自动检查并在设置按钮显示提示点
 -- **GitHub Actions 发版**：推送 `v*` 标签自动用 WiX 构建 Windows MSI 安装包（`*-windows-x64.msi`）、SHA256SUMS.txt 与 `latest.json`，创建 GitHub Release；每周定时刷新默认分支 Rust 依赖缓存
 
 ### ⚡ 改进
 
-- **定时自动拉取**：左侧栏开启后每 60 秒增量拉取当前仓库 issue（窗口失焦/后台降为 5 分钟；403/429 与连续失败指数退避；GitHub/GitLab 使用 ETag 条件请求与 `since` / `updated_after`），拉到新 open issue 时可直接触发自动派发
+- **定时自动拉取**：左侧栏开启后按配置间隔增量拉取当前仓库 issue（默认 60 秒，可在设置「拉取」页配置 10–3600 秒；窗口失焦/后台按 5 倍间隔；403/429 与连续失败指数退避；GitHub/GitLab 使用 ETag 条件请求与 `since` / `updated_after`），拉到新 open issue 时可直接触发自动派发
 - **状态栏呼吸圆点**：底部状态栏左侧新增黑白渐变的呼吸小圆点，缓慢脉动表示应用运行正常未卡住
 - **左侧 Issue 状态提示**：侧边栏 issue 列表显示待发布、发布中、发布失败、已合并主分支、已关闭等状态标签
 - **omp 会话渲染**：运行卡片以 Markdown 展示修复总结，会话过程可滚动查看并按工具 / 状态着色，移除 12 行 / 220 字符截断，运行中自动跟随最新输出；工具调用摘要更简洁（edit 显示目标文件，grep 显示匹配模式与路径）
