@@ -176,7 +176,7 @@ cargo build --release
 
 发布流程由 `.github/workflows/release.yml` 驱动：
 
-- 推送 `v*` 标签（如 `v0.1.2`）时：同步版本号 → 运行 `cargo test` → 构建 release → 打包 exe / zip → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
+- 推送 `v*` 标签（如 `v0.1.2`）时：运行 `cargo test` → 同步版本号 → 构建 release → 打包 exe / zip → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
 - `workflow_dispatch` 可手动构建并上传产物，但不会创建 Release。
 
 ## 常见问题

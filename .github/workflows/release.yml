@@ -67,11 +67,11 @@ jobs:
           "tag=$tag" >> $env:GITHUB_OUTPUT
           Write-Host "Version: $version (tag: $tag)"
 
-      - name: Sync version from git tag
-        run: node .github/scripts/sync-version.mjs
-
       - name: Run Rust unit tests
         run: cargo test
+
+      - name: Sync version from git tag
+        run: node .github/scripts/sync-version.mjs
 
       - name: Build release binary
         run: cargo build --release
