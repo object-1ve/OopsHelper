@@ -42,9 +42,8 @@
 
 从 [Releases](https://github.com/object-1ve/OopsHelper/releases) 下载：
 
-- `OopsHelper-<version>-windows-x64-setup.exe`：NSIS 安装包，按当前用户安装到 `%LOCALAPPDATA%\Programs\OopsHelper`（无需管理员权限），创建开始菜单与桌面快捷方式，并在系统「应用和功能」中注册卸载项；卸载不会删除 `%APPDATA%\OopsHelper` 中的配置与任务记录；
+- `OopsHelper-<version>-windows-x64-portable.zip`：便携版 zip，解压后直接运行 `OopsHelper.exe`；
 - `OopsHelper-<version>-windows-x64.exe`：单文件可执行程序，直接运行；
-- `OopsHelper-<version>-windows-x64.zip`：便携 zip；
 - `SHA256SUMS.txt`：发布资产 SHA-256 校验值；
 - `latest.json`：应用内更新清单。
 
@@ -178,8 +177,10 @@ cargo build --release
 
 发布流程由 `.github/workflows/release.yml` 驱动：
 
-- 推送 `v*` 标签（如 `v0.1.2`）时：运行 `cargo test` → 同步版本号 → 构建 release → 打包 exe / zip → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
-- `workflow_dispatch` 可手动构建并上传产物，但不会创建 Release。
+- 推送 `v*` 标签（如 `v0.1.2`）时：运行 `cargo test --release` → 同步版本号 → 构建 release（复用同一份 release 依赖产物）→ 打包 exe / zip → 生成 `SHA256SUMS.txt` 与 `latest.json` → 创建 GitHub Release；
+- 推送 `master` 且改动 `Cargo.toml` / `Cargo.lock` / 工作流文件时：只运行测试与 release 构建，把依赖缓存写入默认分支供后续 tag 运行恢复（GitHub Actions 缓存不跨 tag 共享）；
+- `workflow_dispatch` 可手动构建并上传产物，但不会创建 Release；
+- 每周日自动运行 `.github/workflows/cache.yml` 刷新默认分支的 Rust 依赖缓存（`CARGO_INCREMENTAL=0`），标签构建可直接命中缓存。
 
 ## 常见问题
 

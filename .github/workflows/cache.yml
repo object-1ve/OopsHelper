@@ -1,0 +1,51 @@
+# =============================================================================
+# Warm Rust cache — weekly (and on demand) on the default branch.
+# GitHub Actions caches are scoped per ref: only caches written on the default
+# branch are visible to tag builds. Keeping master's cache fresh means a v*
+# tag build restores prebuilt release dependencies instead of compiling them
+# from scratch.
+# =============================================================================
+
+name: Warm Rust cache
+
+on:
+  schedule:
+    # Every Sunday 04:00 UTC (12:00 Asia/Shanghai).
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Keep the job id `build` aligned with release.yml so swatinem/rust-cache
+  # computes the same cache key for both workflows.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          # Scheduled/manual runs on the default branch save the cache; any
+          # other ref only restores it.
+          save-if: ${{ github.ref_type == 'branch' }}
+
+      - name: Run Rust unit tests (release)
+        run: cargo test --release
+
+      - name: Build release binary
+        run: cargo build --release
