@@ -15,6 +15,19 @@ pub(super) fn is_resumable(status: RunStatus) -> bool {
     matches!(status, RunStatus::Paused | RunStatus::Stopped)
 }
 
+/// Insert a queued key so pending runs of the same repository stay ordered by
+/// issue number ascending (smaller IDs are fixed first).
+pub(super) fn enqueue_ordered(
+    queue: &mut std::collections::VecDeque<(String, IssueNumber)>,
+    key: (String, IssueNumber),
+) {
+    let position = queue
+        .iter()
+        .position(|queued| queued.0 == key.0 && queued.1 > key.1)
+        .unwrap_or(queue.len());
+    queue.insert(position, key);
+}
+
 impl OopsHelper {
     /// Called from `on_window_should_close` / titlebar close. Returns true when
     /// the window may close right away; otherwise starts pausing active omp
@@ -97,7 +110,7 @@ impl OopsHelper {
                 entry.output.push('\n');
             }
             entry.output.push_str("[继续] 自动继续已暂停的 omp 会话");
-            self.queue.push_back(key);
+            enqueue_ordered(&mut self.queue, key);
             added += 1;
         }
         if added > 0 {
@@ -148,12 +161,13 @@ impl OopsHelper {
             }
         };
         let repo = self.repo.clone();
-        let candidates: Vec<Issue> = self
+        let mut candidates: Vec<Issue> = self
             .issues
             .iter()
             .filter(|issue| issue.state == "open")
             .cloned()
             .collect();
+        candidates.sort_by(|a, b| a.number.cmp(&b.number));
         let mut added = 0usize;
         for issue in candidates {
             let key = (repo.clone(), issue.number.clone());
@@ -162,7 +176,7 @@ impl OopsHelper {
             }
             self.runs
                 .insert(key.clone(), RunEntry::queued(issue, repo_dir.clone()));
-            self.queue.push_back(key);
+            enqueue_ordered(&mut self.queue, key);
             added += 1;
         }
         if added > 0 {

@@ -288,12 +288,31 @@ fn platform_for_host(host: &str) -> Option<Platform> {
 
 /// Issue identifier: numeric for GitHub/GitLab (`42`) and alphanumeric for
 /// Gitee (`I123ABC`). Serialized as a string, deserializes legacy integers too.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Ordering compares numeric identifiers by value (so `2` sorts before `10`)
+/// and places alphanumeric identifiers after numeric ones.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct IssueNumber(String);
 
 impl IssueNumber {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl Ord for IssueNumber {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self.0.parse::<u64>(), other.0.parse::<u64>()) {
+            (Ok(a), Ok(b)) => a.cmp(&b).then_with(|| self.0.cmp(&other.0)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => self.0.cmp(&other.0),
+        }
+    }
+}
+
+impl PartialOrd for IssueNumber {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
     }
 }
 

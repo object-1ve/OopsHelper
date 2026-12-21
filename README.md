@@ -97,7 +97,7 @@ omp 的修复与发布都在本地 Git 仓库中进行：
 - 提示词要求 omp 创建并切换到分支 `oopshelper/issue-<N>`、最小化修复、运行相关测试并提交，不执行 `git push`、不创建 PR。
 - 任务输出实时显示，完整日志保存到 `%APPDATA%\OopsHelper\logs\`；发送给 omp 的提示词保存到 `%APPDATA%\OopsHelper\prompts\`。
 - 关闭应用时，运行中的任务会先请求 omp 中止并保存为「已暂停」；下次启动可点击「继续修复」，或打开左侧「重启后自动继续已暂停任务」。恢复时复用同一 `--session-id`，不会从头重做。
-- 左侧「自动派发 open issue 到 omp」开启后，每次加载 issue 会把尚无任务的 open issue 自动加入队列。
+- 左侧「自动派发 open issue 到 omp」开启后，每次加载 issue 会把尚无任务的 open issue 按编号从小到大自动加入队列。
 
 ### 5. 发布修复
 

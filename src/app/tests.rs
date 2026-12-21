@@ -573,6 +573,50 @@ fn paused_and_stopped_runs_are_resumable() {
 }
 
 #[test]
+fn issue_numbers_order_numerically_with_alphanumeric_last() {
+    let mut numbers = vec![
+        IssueNumber::from("10"),
+        IssueNumber::from("I2"),
+        IssueNumber::from("2"),
+        IssueNumber::from("1"),
+        IssueNumber::from("I10"),
+        IssueNumber::from(12u64),
+    ];
+    numbers.sort();
+    assert_eq!(
+        numbers.iter().map(IssueNumber::as_str).collect::<Vec<_>>(),
+        vec!["1", "2", "10", "12", "I10", "I2"]
+    );
+}
+
+#[test]
+fn auto_dispatch_queue_keeps_smaller_issue_ids_first() {
+    use super::runs::enqueue_ordered;
+    let mut queue = std::collections::VecDeque::new();
+    enqueue_ordered(&mut queue, ("o/r".into(), IssueNumber::from(10)));
+    enqueue_ordered(&mut queue, ("o/r".into(), IssueNumber::from(2)));
+    enqueue_ordered(&mut queue, ("o/r".into(), IssueNumber::from(3)));
+    enqueue_ordered(&mut queue, ("o/r".into(), IssueNumber::from(1)));
+    enqueue_ordered(&mut queue, ("o/other".into(), IssueNumber::from(5)));
+    enqueue_ordered(&mut queue, ("o/r".into(), IssueNumber::from(20)));
+    let ordered: Vec<(String, String)> = queue
+        .into_iter()
+        .map(|(repo, number)| (repo, number.to_string()))
+        .collect();
+    assert_eq!(
+        ordered,
+        vec![
+            ("o/r".to_string(), "1".to_string()),
+            ("o/r".to_string(), "2".to_string()),
+            ("o/r".to_string(), "3".to_string()),
+            ("o/r".to_string(), "10".to_string()),
+            ("o/other".to_string(), "5".to_string()),
+            ("o/r".to_string(), "20".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn validates_local_repo_path() {
     assert!(validate_local_repo("").is_err());
     assert!(validate_local_repo("D:\\definitely-not-a-real-path-oopshelper").is_err());
