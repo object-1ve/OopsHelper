@@ -2,7 +2,9 @@
 
 use serde::Deserialize;
 
-use super::http::{api_error, build_agent, encode_path, rate_from_headers};
+use super::http::{
+    api_error, build_agent, encode_path, encode_query, header_string, rate_from_headers,
+};
 use super::types::{
     CommentInfo, FetchResult, Issue, IssueNumber, Label, Platform, RepoRef, User,
 };
@@ -134,12 +136,18 @@ pub(super) fn fetch_issues_at(
     page: u32,
     per_page: u32,
     token: Option<&str>,
+    since: Option<&str>,
+    etag: Option<&str>,
 ) -> Result<FetchResult, String> {
     let project = encode_path(&repo.path);
-    let url = format!(
+    let mut url = format!(
         "{base}/projects/{project}/issues?state={}&order_by=updated_at&sort=desc&per_page={per_page}&page={page}",
         state_query(state)
     );
+    if let Some(since) = since.map(str::trim).filter(|value| !value.is_empty()) {
+        url.push_str("&updated_after=");
+        url.push_str(&encode_query(since));
+    }
     let agent = build_agent(use_proxy);
     let mut request = agent
         .get(&url)
@@ -149,6 +157,9 @@ pub(super) fn fetch_issues_at(
         request = request
             .header("PRIVATE-TOKEN", token)
             .header("Authorization", format!("Bearer {token}"));
+    }
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.header("If-None-Match", etag);
     }
     let mut response = request
         .call()
@@ -162,6 +173,17 @@ pub(super) fn fetch_issues_at(
         response.headers(),
         &["ratelimit-limit", "x-ratelimit-limit"],
     );
+    let response_etag = header_string(response.headers(), "etag");
+    if status == 304 {
+        return Ok(FetchResult {
+            issues: Vec::new(),
+            has_more: false,
+            rate_remaining,
+            rate_limit,
+            etag: response_etag.or_else(|| etag.map(str::to_string)),
+            not_modified: true,
+        });
+    }
     let text = response
         .body_mut()
         .read_to_string()
@@ -178,6 +200,8 @@ pub(super) fn fetch_issues_at(
         has_more: fetched >= per_page,
         rate_remaining,
         rate_limit,
+        etag: response_etag,
+        not_modified: false,
     })
 }
 

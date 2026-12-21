@@ -1,4 +1,7 @@
 use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
+use super::poll::{
+    is_rate_limit_error, merge_poll_issues, poll_interval_secs, poll_since,
+};
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
 };
@@ -265,6 +268,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
         serde_json::from_str(r#"{"repo":"o/r","auto_dispatch":false}"#).unwrap();
     assert_eq!(old.token, None);
     assert_eq!(old.repos, None);
+    assert_eq!(old.auto_poll, None);
 
     let mut dirs = std::collections::HashMap::new();
     dirs.insert(
@@ -275,6 +279,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
         token: Some("ghp_test".into()),
         gitlab_token: Some("glpat_test".into()),
         gitee_token: Some("gitee_test".into()),
+        auto_poll: Some(true),
         repos: Some(vec![
             "object-1ve/OopsEditor".into(),
             "object-1ve/OopsLauncher".into(),
@@ -287,6 +292,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(back.token.as_deref(), Some("ghp_test"));
     assert_eq!(back.gitlab_token.as_deref(), Some("glpat_test"));
     assert_eq!(back.gitee_token.as_deref(), Some("gitee_test"));
+    assert_eq!(back.auto_poll, Some(true));
     assert_eq!(
         back.repos,
         Some(vec![
@@ -384,6 +390,73 @@ fn repo_list_normalizes_dedupes_and_includes_current() {
     );
     assert_eq!(repos[0], "object-1ve/OopsEditor");
     assert!(repos.contains(&"object-1ve/OopsLauncher".to_string()));
+}
+
+fn issue_with(id: u64, state: &str, updated_at: &str) -> Issue {
+    let mut issue = sample_issue();
+    issue.id = id;
+    issue.number = IssueNumber::from(id);
+    issue.state = state.into();
+    issue.updated_at = updated_at.into();
+    issue
+}
+
+#[test]
+fn poll_interval_backs_off_and_slows_in_background() {
+    assert_eq!(poll_interval_secs(true, 0), 60);
+    assert_eq!(poll_interval_secs(false, 0), 300);
+    assert_eq!(poll_interval_secs(true, 1), 120);
+    assert_eq!(poll_interval_secs(true, 2), 240);
+    assert_eq!(poll_interval_secs(true, 3), 480);
+    assert_eq!(poll_interval_secs(true, 4), 900);
+    assert_eq!(poll_interval_secs(true, 5), 900);
+    assert_eq!(poll_interval_secs(false, 1), 600);
+    assert_eq!(poll_interval_secs(false, 2), 900);
+}
+
+#[test]
+fn rate_limit_errors_are_classified() {
+    assert!(is_rate_limit_error("GitHub API 403：API rate limit exceeded"));
+    assert!(is_rate_limit_error("GitLab API 429：Too Many Requests"));
+    assert!(is_rate_limit_error("可能触发了 GitHub 未认证限流"));
+    assert!(!is_rate_limit_error("网络请求失败：connection refused"));
+}
+
+#[test]
+fn poll_since_uses_newest_updated_at_with_overlap() {
+    let older = issue_with(1, "open", "2026-01-02T00:00:00Z");
+    let newer = issue_with(2, "open", "2026-01-02T01:30:00Z");
+    assert_eq!(
+        poll_since(&[older, newer]),
+        Some("2026-01-02T01:29:00Z".to_string())
+    );
+    assert_eq!(poll_since(&[]), None);
+    let invalid = issue_with(3, "open", "t");
+    assert_eq!(poll_since(&[invalid]), None);
+}
+
+#[test]
+fn merge_poll_issues_upserts_filters_and_sorts() {
+    let mut open = vec![
+        issue_with(1, "open", "2026-01-02T00:00:00Z"),
+        issue_with(2, "open", "2026-01-02T01:00:00Z"),
+    ];
+    let updated_closed = issue_with(2, "closed", "2026-01-02T02:00:00Z");
+    let created = issue_with(3, "open", "2026-01-02T03:00:00Z");
+    merge_poll_issues(
+        &mut open,
+        vec![updated_closed.clone(), created.clone()],
+        "open",
+    );
+    assert_eq!(open.iter().map(|issue| issue.id).collect::<Vec<_>>(), vec![3, 1]);
+
+    let mut all = vec![
+        issue_with(1, "open", "2026-01-02T00:00:00Z"),
+        issue_with(2, "open", "2026-01-02T01:00:00Z"),
+    ];
+    merge_poll_issues(&mut all, vec![updated_closed, created], "all");
+    assert_eq!(all.iter().map(|issue| issue.id).collect::<Vec<_>>(), vec![3, 2, 1]);
+    assert_eq!(all[1].state, "closed");
 }
 
 #[test]

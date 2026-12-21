@@ -125,6 +125,12 @@ impl OopsHelper {
                 .truncate()
                 .text_color(rgb(theme::ERROR))
                 .child(error.clone())
+        } else if let Some(error) = &self.poll_error {
+            div()
+                .min_w(px(0.))
+                .truncate()
+                .text_color(rgb(theme::ERROR))
+                .child(error.clone())
         } else {
             let mut parts = Vec::new();
             if let Some((repo, number)) = &self.active_run {
@@ -134,6 +140,9 @@ impl OopsHelper {
             }
             if self.auto_dispatch {
                 parts.push("自动派发 ON".to_string());
+            }
+            if self.auto_poll {
+                parts.push("定时拉取 ON".to_string());
             }
             if let Some((remaining, limit)) = self.rate {
                 parts.push(format!("API {remaining}/{limit}"));

@@ -2,7 +2,7 @@
 
 use serde::Deserialize;
 
-use super::http::{api_error, build_agent, encode_query, rate_from_headers};
+use super::http::{api_error, build_agent, encode_query, header_string, rate_from_headers};
 use super::types::{
     CommentInfo, FetchResult, Issue, IssueNumber, Label, Platform, RepoRef, User,
 };
@@ -132,6 +132,8 @@ pub(super) fn fetch_issues_at(
     page: u32,
     per_page: u32,
     token: Option<&str>,
+    _since: Option<&str>,
+    etag: Option<&str>,
 ) -> Result<FetchResult, String> {
     let url = format!(
         "{base}/repos/{}/{}/issues?state={state}&sort=updated&direction=desc&per_page={per_page}&page={page}",
@@ -140,10 +142,14 @@ pub(super) fn fetch_issues_at(
     );
     let url = with_token(url, token);
     let agent = build_agent(use_proxy);
-    let mut response = agent
+    let mut request = agent
         .get(&url)
         .header("Accept", "application/json")
-        .header("User-Agent", "OopsIssues")
+        .header("User-Agent", "OopsIssues");
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.header("If-None-Match", etag);
+    }
+    let mut response = request
         .call()
         .map_err(|err| format!("网络请求失败：{err}"))?;
     let status = response.status().as_u16();
@@ -155,6 +161,17 @@ pub(super) fn fetch_issues_at(
         response.headers(),
         &["x-ratelimit-limit", "ratelimit-limit"],
     );
+    let response_etag = header_string(response.headers(), "etag");
+    if status == 304 {
+        return Ok(FetchResult {
+            issues: Vec::new(),
+            has_more: false,
+            rate_remaining,
+            rate_limit,
+            etag: response_etag.or_else(|| etag.map(str::to_string)),
+            not_modified: true,
+        });
+    }
     let text = response
         .body_mut()
         .read_to_string()
@@ -171,6 +188,8 @@ pub(super) fn fetch_issues_at(
         has_more: fetched >= per_page,
         rate_remaining,
         rate_limit,
+        etag: response_etag,
+        not_modified: false,
     })
 }
 

@@ -199,6 +199,7 @@ impl OopsHelper {
             repo_dirs: Some(self.repo_dirs.clone()),
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
+            auto_poll: Some(self.auto_poll),
             token: self.saved_tokens.get(&Platform::GitHub).cloned(),
             gitlab_token: self.saved_tokens.get(&Platform::GitLab).cloned(),
             gitee_token: self.saved_tokens.get(&Platform::Gitee).cloned(),

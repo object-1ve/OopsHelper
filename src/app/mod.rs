@@ -19,6 +19,7 @@ mod changelog;
 mod detail;
 mod markdown;
 mod persistence;
+mod poll;
 mod publish;
 mod runs;
 mod settings;
@@ -159,6 +160,8 @@ struct SavedConfig {
     repo_dirs: Option<HashMap<String, String>>,
     auto_dispatch: Option<bool>,
     auto_resume: Option<bool>,
+    #[serde(default)]
+    auto_poll: Option<bool>,
     /// GitHub token saved from the settings modal (stored as plain text in config.json).
     #[serde(default)]
     token: Option<String>,
@@ -330,6 +333,14 @@ pub struct OopsHelper {
     omp_program: String,
     auto_dispatch: bool,
     auto_resume: bool,
+    auto_poll: bool,
+    window_active: bool,
+    poll_generation: u64,
+    poll_in_flight: bool,
+    poll_failures: u32,
+    poll_last_attempt: Option<Instant>,
+    poll_etags: HashMap<(String, String), String>,
+    poll_error: Option<String>,
     shutting_down: bool,
     allow_close: bool,
     window_handle: Option<AnyWindowHandle>,
@@ -433,6 +444,7 @@ impl OopsHelper {
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
         let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
         let auto_resume = saved.auto_resume.unwrap_or(false);
+        let auto_poll = saved.auto_poll.unwrap_or(false);
         let repo_dir_input = cx.new(|cx| {
             TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
         });
@@ -464,6 +476,14 @@ impl OopsHelper {
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
             auto_resume,
+            auto_poll,
+            window_active: true,
+            poll_generation: 0,
+            poll_in_flight: false,
+            poll_failures: 0,
+            poll_last_attempt: None,
+            poll_etags: HashMap::new(),
+            poll_error: None,
             shutting_down: false,
             allow_close: false,
             window_handle: None,
@@ -501,6 +521,7 @@ impl OopsHelper {
             this.queue_paused_runs(cx);
         }
         this.start_update_check(false, cx);
+        this.start_poll_loop(cx);
         this
     }
 
@@ -551,6 +572,7 @@ impl OopsHelper {
 
         let state = self.state_filter.query().to_string();
         let token = self.current_token_for(&repo);
+        let etag_key = (repo.clone(), state.clone());
 
         if repo != self.repo {
             // Persist the previous repo's local directory before swapping inputs.
@@ -575,6 +597,11 @@ impl OopsHelper {
         self.has_more = false;
         self.page = 1;
         self.rate = None;
+        self.poll_etags.remove(&etag_key);
+        self.poll_generation = self.poll_generation.wrapping_add(1);
+        self.poll_failures = 0;
+        self.poll_error = None;
+        self.poll_last_attempt = Some(Instant::now());
         self.list_scroll.set_offset(point(px(0.), px(0.)));
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
         cx.notify();
@@ -583,7 +610,15 @@ impl OopsHelper {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    forge::fetch_issues(&repo_for_task, &state, 1, PAGE_SIZE, token.as_deref())
+                    forge::fetch_issues(
+                        &repo_for_task,
+                        &state,
+                        1,
+                        PAGE_SIZE,
+                        token.as_deref(),
+                        None,
+                        None,
+                    )
                 })
                 .await;
 
@@ -592,6 +627,9 @@ impl OopsHelper {
                 match result {
                     Ok(data) => {
                         this.apply_rate(&data);
+                        if let Some(etag) = data.etag.clone() {
+                            this.poll_etags.insert(etag_key, etag);
+                        }
                         this.has_more = data.has_more;
                         this.page = 1;
                         this.issues = data.issues;
@@ -640,7 +678,15 @@ impl OopsHelper {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    forge::fetch_issues(&repo, &state, next_page, PAGE_SIZE, token.as_deref())
+                    forge::fetch_issues(
+                        &repo,
+                        &state,
+                        next_page,
+                        PAGE_SIZE,
+                        token.as_deref(),
+                        None,
+                        None,
+                    )
                 })
                 .await;
 

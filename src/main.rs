@@ -46,9 +46,14 @@ fn main() {
                     this.set_window_handle(handle);
                     this
                 });
-                view.update(cx, |_, cx| {
+                view.update(cx, |this, cx| {
+                    this.set_window_active(window.is_window_active(), cx);
                     cx.observe_window_bounds(window, |_, _, cx| cx.notify())
                         .detach();
+                    cx.observe_window_activation(window, |this, window, cx| {
+                        this.set_window_active(window.is_window_active(), cx);
+                    })
+                    .detach();
                 });
                 let entity = view.clone();
                 window.on_window_should_close(cx, move |_window, cx| {

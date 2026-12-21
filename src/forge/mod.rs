@@ -53,6 +53,8 @@ pub fn fetch_issues(
     page: u32,
     per_page: u32,
     token: Option<&str>,
+    since: Option<&str>,
+    etag: Option<&str>,
 ) -> Result<FetchResult, String> {
     let repo_ref = parse_repo(repo)?;
     fetch_issues_at(
@@ -63,6 +65,8 @@ pub fn fetch_issues(
         page,
         per_page,
         token,
+        since,
+        etag,
     )
 }
 
@@ -75,17 +79,19 @@ pub fn fetch_issues_at(
     page: u32,
     per_page: u32,
     token: Option<&str>,
+    since: Option<&str>,
+    etag: Option<&str>,
 ) -> Result<FetchResult, String> {
     let repo_ref = parse_repo(repo)?;
     match repo_ref.platform {
         Platform::GitHub => github::fetch_issues_at(
-            base, use_proxy, &repo_ref, state, page, per_page, token,
+            base, use_proxy, &repo_ref, state, page, per_page, token, since, etag,
         ),
         Platform::GitLab => gitlab::fetch_issues_at(
-            base, use_proxy, &repo_ref, state, page, per_page, token,
+            base, use_proxy, &repo_ref, state, page, per_page, token, since, etag,
         ),
         Platform::Gitee => gitee::fetch_issues_at(
-            base, use_proxy, &repo_ref, state, page, per_page, token,
+            base, use_proxy, &repo_ref, state, page, per_page, token, since, etag,
         ),
     }
 }

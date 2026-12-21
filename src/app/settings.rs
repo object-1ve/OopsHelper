@@ -214,6 +214,10 @@ impl OopsHelper {
                 self.saved_tokens.insert(platform, raw);
             }
         }
+        self.poll_etags.clear();
+        self.poll_failures = 0;
+        self.poll_error = None;
+        self.poll_last_attempt = None;
         self.save_config(cx);
         self.settings_open = false;
         cx.notify();

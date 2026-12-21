@@ -230,6 +230,48 @@ impl OopsHelper {
                     .child("重启后自动继续已暂停任务"),
             );
 
+        let poll_box = div()
+            .flex_none()
+            .size(px(14.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if self.auto_poll {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::BORDER)
+            })
+            .bg(if self.auto_poll {
+                rgb(theme::ACCENT_FILL)
+            } else {
+                rgb(theme::POPUP)
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::ON_ACCENT))
+            .child(if self.auto_poll { "✓" } else { "" });
+
+        let poll_row = div()
+            .id("auto-poll-toggle")
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(4.))
+            .py(px(4.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_poll(cx)))
+            .child(poll_box)
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme::TEXT))
+                    .child("定时自动拉取 issue（60 秒）"),
+            );
+
         let repo_chips = div()
             .flex()
             .flex_wrap()
@@ -305,6 +347,7 @@ impl OopsHelper {
             .child(self.repo_dir_input.clone())
             .child(auto_row)
             .child(resume_row)
+            .child(poll_row)
             .child(
                 div()
                     .px(px(2.))

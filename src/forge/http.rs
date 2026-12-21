@@ -38,6 +38,16 @@ pub(super) fn rate_from_headers(
         .find_map(|name| parse_rate(headers.get(*name).and_then(|v| v.to_str().ok())))
 }
 
+/// Trimmed response header value, or `None` when absent/blank.
+pub(super) fn header_string(headers: &ureq::http::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiError {
     message: Option<Value>,

@@ -1,7 +1,7 @@
 //! GitHub REST API v3 client.
 
 
-use super::http::{api_error, build_agent, rate_from_headers};
+use super::http::{api_error, build_agent, encode_query, header_string, rate_from_headers};
 use super::types::{CommentInfo, FetchResult, Issue, IssueNumber, Platform, RepoRef};
 
 const PLATFORM: Platform = Platform::GitHub;
@@ -25,11 +25,17 @@ pub(super) fn fetch_issues_at(
     page: u32,
     per_page: u32,
     token: Option<&str>,
+    since: Option<&str>,
+    etag: Option<&str>,
 ) -> Result<FetchResult, String> {
-    let url = format!(
+    let mut url = format!(
         "{base}/repos/{}/issues?state={state}&sort=updated&direction=desc&per_page={per_page}&page={page}",
         repo.path
     );
+    if let Some(since) = since.map(str::trim).filter(|value| !value.is_empty()) {
+        url.push_str("&since=");
+        url.push_str(&encode_query(since));
+    }
     let agent = build_agent(use_proxy);
     let mut request = agent
         .get(&url)
@@ -38,6 +44,9 @@ pub(super) fn fetch_issues_at(
         .header("User-Agent", "OopsIssues");
     if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
         request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        request = request.header("If-None-Match", etag);
     }
     let mut response = request
         .call()
@@ -51,6 +60,17 @@ pub(super) fn fetch_issues_at(
         response.headers(),
         &["x-ratelimit-limit", "ratelimit-limit"],
     );
+    let response_etag = header_string(response.headers(), "etag");
+    if status == 304 {
+        return Ok(FetchResult {
+            issues: Vec::new(),
+            has_more: false,
+            rate_remaining,
+            rate_limit,
+            etag: response_etag.or_else(|| etag.map(str::to_string)),
+            not_modified: true,
+        });
+    }
     let text = response
         .body_mut()
         .read_to_string()
@@ -70,6 +90,8 @@ pub(super) fn fetch_issues_at(
         has_more: fetched >= per_page,
         rate_remaining,
         rate_limit,
+        etag: response_etag,
+        not_modified: false,
     })
 }
 

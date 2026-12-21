@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 
 /// One-shot local HTTP server returning a canned response and recording the
 /// request line + headers + body it received.
-fn spawn_mock(status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
+fn spawn_mock_with_headers(
+    status: u16,
+    headers: &'static str,
+    body: &'static str,
+) -> (String, Arc<Mutex<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let captured = Arc::new(Mutex::new(String::new()));
@@ -36,13 +40,17 @@ fn spawn_mock(status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
         full.push_str(&String::from_utf8_lossy(&body_bytes));
         *captured_for_thread.lock().unwrap() = full;
         let response = format!(
-            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     });
     (format!("http://{addr}"), captured)
+}
+
+fn spawn_mock(status: u16, body: &'static str) -> (String, Arc<Mutex<String>>) {
+    spawn_mock_with_headers(status, "", body)
 }
 
 #[test]
@@ -232,7 +240,9 @@ fn github_fetch_filters_pull_requests_and_keeps_legacy_path() {
             {"id":2,"number":43,"title":"PR","body":null,"state":"open","user":null,"labels":[],"comments":0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/o/r/pull/43","pull_request":{}}
         ]"#,
     );
-    let result = fetch_issues_at(&base, false, "o/r", "open", 1, 2, Some("tok")).expect("fetch");
+    let result =
+        fetch_issues_at(&base, false, "o/r", "open", 1, 2, Some("tok"), None, None)
+            .expect("fetch");
     assert_eq!(result.issues.len(), 1);
     assert_eq!(result.issues[0].number.as_str(), "42");
     assert!(result.has_more);
@@ -264,8 +274,18 @@ fn gitlab_fetch_maps_fields_and_uses_encoded_project_path() {
             "web_url":"https://gitlab.com/group/repo/-/issues/42"
         }]"##,
     );
-    let result = fetch_issues_at(&base, false, "gitlab.com/group/repo", "open", 1, 1, Some("tok"))
-        .expect("fetch");
+    let result = fetch_issues_at(
+        &base,
+        false,
+        "gitlab.com/group/repo",
+        "open",
+        1,
+        1,
+        Some("tok"),
+        None,
+        None,
+    )
+    .expect("fetch");
     assert_eq!(result.issues.len(), 1);
     let issue = &result.issues[0];
     assert_eq!(issue.id, 11);
@@ -310,8 +330,18 @@ fn gitee_fetch_maps_fields_and_passes_access_token() {
             "html_url":"https://gitee.com/o/r/issues/I123ABC"
         }]"##,
     );
-    let result =
-        fetch_issues_at(&base, false, "gitee.com/o/r", "open", 1, 1, Some("tok")).expect("fetch");
+    let result = fetch_issues_at(
+        &base,
+        false,
+        "gitee.com/o/r",
+        "open",
+        1,
+        1,
+        Some("tok"),
+        None,
+        None,
+    )
+    .expect("fetch");
     assert_eq!(result.issues.len(), 1);
     let issue = &result.issues[0];
     assert_eq!(issue.id, 99);
@@ -327,6 +357,84 @@ fn gitee_fetch_maps_fields_and_passes_access_token() {
         request.starts_with(
             "GET /repos/o/r/issues?state=open&sort=updated&direction=desc&per_page=1&page=1&access_token=tok "
         ),
+        "{request}"
+    );
+}
+
+#[test]
+fn github_fetch_sends_since_and_handles_not_modified() {
+    let (base, captured) = spawn_mock_with_headers(304, "ETag: \"etag-1\"\r\n", "");
+    let result = fetch_issues_at(
+        &base,
+        false,
+        "o/r",
+        "open",
+        1,
+        50,
+        Some("tok"),
+        Some("2026-01-01T23:59:00Z"),
+        Some("\"etag-1\""),
+    )
+    .expect("fetch");
+    assert!(result.not_modified);
+    assert!(result.issues.is_empty());
+    assert!(!result.has_more);
+    assert_eq!(result.etag.as_deref(), Some("\"etag-1\""));
+    let request = captured.lock().unwrap().clone();
+    assert!(
+        request.starts_with(
+            "GET /repos/o/r/issues?state=open&sort=updated&direction=desc&per_page=50&page=1&since=2026-01-01T23%3A59%3A00Z "
+        ),
+        "{request}"
+    );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"etag-1\""),
+        "{request}"
+    );
+}
+
+#[test]
+fn github_fetch_returns_etag_for_next_poll() {
+    let (base, _) = spawn_mock_with_headers(
+        200,
+        "ETag: W/\"etag-2\"\r\n",
+        r#"[{"id":1,"number":42,"title":"Issue","body":null,"state":"open","user":null,"labels":[],"comments":0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-02T00:00:00Z","html_url":"https://github.com/o/r/issues/42"}]"#,
+    );
+    let result = fetch_issues_at(&base, false, "o/r", "open", 1, 50, None, None, None)
+        .expect("fetch");
+    assert!(!result.not_modified);
+    assert_eq!(result.issues.len(), 1);
+    assert_eq!(result.etag.as_deref(), Some("W/\"etag-2\""));
+}
+
+#[test]
+fn gitlab_fetch_sends_updated_after_and_etag() {
+    let (base, captured) = spawn_mock(200, "[]");
+    let result = fetch_issues_at(
+        &base,
+        false,
+        "gitlab.com/group/repo",
+        "open",
+        1,
+        50,
+        Some("tok"),
+        Some("2026-01-01T23:59:00Z"),
+        Some("\"gl-etag\""),
+    )
+    .expect("fetch");
+    assert!(result.issues.is_empty());
+    assert!(!result.not_modified);
+    let request = captured.lock().unwrap().clone();
+    assert!(
+        request.contains("&updated_after=2026-01-01T23%3A59%3A00Z "),
+        "{request}"
+    );
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("if-none-match: \"gl-etag\""),
         "{request}"
     );
 }
