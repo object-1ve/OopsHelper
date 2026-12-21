@@ -21,6 +21,7 @@ on:
 
 permissions:
   contents: write
+  issues: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -109,6 +110,7 @@ jobs:
         shell: pwsh
         env:
           TAG: ${{ steps.version.outputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node .github/scripts/release-body.mjs $env:TAG release_body.md
 
       - name: Generate updater release notes from git history

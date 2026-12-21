@@ -13,7 +13,11 @@
  *
  * Commits are grouped by their `[ADD]` / `[IMP]` / `[REF]` / `[REM]` / `[FIX]`
  * prefix (the OopsHelper commit convention), matching the release layout of
- * DEEIX-AI/Winc: categorized sections followed by a download table.
+ * DEEIX-AI/Winc: categorized sections followed by a download table. Commits
+ * published from an issue show the issue link like Winc's release notes:
+ * the mapping comes from `oopshelper/issue-<N>` branches locally and from the
+ * publish comments (`commit URL`) through the GitHub API in CI; `#N` references
+ * in commit messages are used as a fallback.
  */
 
 import { execSync } from "node:child_process";
@@ -49,18 +53,36 @@ function previousTag(tag) {
   return out ? out.trim() : null;
 }
 
+function issueRef(text) {
+  const match = text.match(/(?:^|[^\w])#(\d+)\b/);
+  return match ? Number(match[1]) : null;
+}
+
+function stripTrailingIssueRef(text) {
+  return text.replace(/\s*[（(]#\d+[）)]\s*$/, "").trim() || text;
+}
+
 function parseCommits(log) {
   const items = [];
-  for (const line of log.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const tab = line.indexOf("\t");
-    if (tab < 0) continue;
-    const hash = line.slice(0, tab).trim();
-    const subject = line.slice(tab + 1).trim();
+  for (const record of log.split("\0")) {
+    if (!record.trim()) continue;
+    const [hashRaw, subjectRaw = "", bodyRaw = ""] = record.split("\x1f");
+    const hash = hashRaw.trim();
+    if (!hash) continue;
+    const subject = subjectRaw.trim();
+    const body = bodyRaw.trim();
     const match = subject.match(/^\[(ADD|IMP|REF|REM|FIX)\]\s*(.*)$/i);
     const type = match ? match[1].toUpperCase() : "OTHER";
-    const text = match ? match[2].trim() || subject : subject;
-    items.push({ hash, short: hash.slice(0, 7), text, type });
+    const rawText = match ? match[2].trim() || subject : subject;
+    const text = stripTrailingIssueRef(rawText);
+    items.push({
+      hash,
+      short: hash.slice(0, 7),
+      text,
+      type,
+      messageIssue: issueRef(`${subject}\n${body}`),
+      issue: null,
+    });
   }
   return items;
 }
@@ -72,13 +94,94 @@ function grouped(items) {
   })).filter((section) => section.entries.length > 0);
 }
 
+/** Map tip commit hash -> issue number from local `oopshelper/issue-<N>` branches. */
+function localIssueMap() {
+  const map = new Map();
+  // `git show-ref` avoids `%(...)` format atoms, which cmd.exe treats as grouping.
+  const out = tryExec("git show-ref");
+  if (!out) return map;
+  for (const line of out.split(/\r?\n/)) {
+    const space = line.indexOf(" ");
+    if (space < 0) continue;
+    const hash = line.slice(0, space).trim().toLowerCase();
+    const ref = line.slice(space + 1).trim();
+    const match = ref.match(/^(?:refs\/heads\/oopshelper|refs\/remotes\/origin\/oopshelper)\/issue-(\d+)$/);
+    if (match) map.set(hash, Number(match[1]));
+  }
+  return map;
+}
+
+function lookupIssue(map, hash) {
+  if (map.has(hash)) return map.get(hash);
+  for (const [key, issue] of map) {
+    if (key.length >= 7 && (hash.startsWith(key) || key.startsWith(hash))) return issue;
+  }
+  return null;
+}
+
+async function fetchIssueMap(repo, token, since) {
+  const apiBase = (process.env.GITHUB_API_URL || "https://api.github.com").replace(/\/$/, "");
+  const [owner, name] = repo.split("/");
+  if (!owner || !name) return new Map();
+  const headers = {
+    Accept: "application/vnd.github+json",
+    Authorization: `Bearer ${token}`,
+    "User-Agent": "OopsHelper-release-notes",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  const getJson = async (url) => {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(15000) });
+    if (!response.ok) throw new Error(`GitHub API ${response.status} (${url})`);
+    return response.json();
+  };
+
+  const sinceQuery = since ? `&since=${encodeURIComponent(since)}` : "";
+  const issues = [];
+  for (let page = 1; ; page += 1) {
+    const url = `${apiBase}/repos/${owner}/${name}/issues?state=all&sort=updated&direction=desc&per_page=100&page=${page}${sinceQuery}`;
+    const batch = await getJson(url);
+    issues.push(...batch.filter((issue) => !issue.pull_request));
+    if (batch.length < 100) break;
+  }
+
+  const map = new Map();
+  for (const issue of issues) {
+    for (let page = 1; ; page += 1) {
+      const url = `${apiBase}/repos/${owner}/${name}/issues/${issue.number}/comments?per_page=100&page=${page}`;
+      const comments = await getJson(url);
+      for (const comment of comments) {
+        const body = String(comment.body || "");
+        for (const match of body.matchAll(/\/commit\/([0-9a-fA-F]{7,40})/g)) {
+          map.set(match[1].toLowerCase(), Number(issue.number));
+        }
+      }
+      if (comments.length < 100) break;
+    }
+  }
+  return map;
+}
+
+/** Issues published before this release cannot be referenced by its commits. */
+function sinceDate(prevTag) {
+  if (!prevTag) return null;
+  const raw = tryExec(`git log -1 --format=%cI ${prevTag}`);
+  if (!raw) return null;
+  const time = Date.parse(raw.trim());
+  if (Number.isNaN(time)) return null;
+  return new Date(time - 24 * 60 * 60 * 1000).toISOString();
+}
+
 function buildReleaseBody(version, items, repo) {
   const parts = [];
   for (const section of grouped(items)) {
     parts.push(`### ${section.heading}`, "");
     for (const item of section.entries) {
-      const commitUrl = `https://github.com/${repo}/commit/${item.hash}`;
-      parts.push(`- ${item.text}（[${item.short}](${commitUrl})）`);
+      const links = [];
+      if (item.issue) {
+        links.push(`[#${item.issue}](https://github.com/${repo}/issues/${item.issue})`);
+      }
+      links.push(`[${item.short}](https://github.com/${repo}/commit/${item.hash})`);
+      parts.push(`- ${item.text}（${links.join(" · ")}）`);
     }
     parts.push("");
   }
@@ -114,7 +217,7 @@ function buildUpdaterNotes(items) {
   return `${parts.join("\n").trimEnd()}\n`;
 }
 
-function main() {
+async function main() {
   const args = process.argv.slice(2);
   const notes = args.includes("--notes");
   const positional = args.filter((arg) => arg !== "--notes");
@@ -129,23 +232,42 @@ function main() {
   // `^{commit}` is mangled by cmd.exe on Windows runners, so check the tag ref
   // directly; otherwise the range silently falls back to the whole history.
   const tagExists = tryExec(`git rev-parse --verify --quiet refs/tags/${tag}`) !== null;
+  let prevTag = null;
   let range;
   if (tagExists) {
-    const prev = previousTag(tag);
-    range = prev ? `${prev}..${tag}` : tag;
+    prevTag = previousTag(tag);
+    range = prevTag ? `${prevTag}..${tag}` : tag;
   } else {
     range = "HEAD";
   }
 
-  const log = tryExec(`git log --no-merges --format=%H%x09%s --no-decorate ${range}`);
+  const log = tryExec(
+    `git log --no-merges -z --format=%H%x1f%s%x1f%b --no-decorate ${range}`,
+  );
   if (log === null) {
     console.error(`无法从 git 获取提交记录（范围: ${range}）。`);
     process.exit(1);
   }
   const items = parseCommits(log);
-  const body = notes
-    ? buildUpdaterNotes(items)
-    : buildReleaseBody(version, items, process.env.GITHUB_REPOSITORY || DEFAULT_REPO);
+  const repo = process.env.GITHUB_REPOSITORY || DEFAULT_REPO;
+
+  if (!notes) {
+    const issueMap = localIssueMap();
+    const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+    if (token) {
+      try {
+        const apiMap = await fetchIssueMap(repo, token, sinceDate(prevTag));
+        for (const [hash, issue] of apiMap) issueMap.set(hash, issue);
+      } catch (err) {
+        console.error(`无法从 GitHub API 获取 issue 对应关系：${err.message || err}`);
+      }
+    }
+    for (const item of items) {
+      item.issue = lookupIssue(issueMap, item.hash) ?? item.messageIssue;
+    }
+  }
+
+  const body = notes ? buildUpdaterNotes(items) : buildReleaseBody(version, items, repo);
 
   if (outFile) {
     writeFileSync(outFile, body);
@@ -155,4 +277,4 @@ function main() {
   }
 }
 
-main();
+await main();
