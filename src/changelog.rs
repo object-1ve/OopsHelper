@@ -13,7 +13,7 @@ pub fn current_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// One release entry, e.g. `## 0.1.0 · 2026-12-21`.
+/// One release entry, e.g. `## 0.1.7 · 2026-12-22`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub version: String,
@@ -252,18 +252,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_changelog_parses_with_current_version_first() {
+    fn bundled_changelog_lists_releases_newest_first() {
         let releases = releases();
-        assert!(!releases.is_empty());
-        assert_eq!(releases[0].version, current_version());
+        assert!(releases.len() >= 2);
         assert!(releases[0].date.is_some());
+        // Release builds sync Cargo.toml from the tag before compiling, so the
+        // running version must have an entry in the bundled changelog.
+        assert!(
+            releases
+                .iter()
+                .any(|release| release.version == current_version())
+        );
+        assert!(
+            releases
+                .windows(2)
+                .all(|pair| version_tuple(&pair[0].version) > version_tuple(&pair[1].version))
+        );
         let sections = &releases[0].sections;
         assert!(sections.len() >= 3, "{sections:?}");
-        assert!(sections.iter().any(|section| section.heading.contains("新功能")));
-        assert!(sections.iter().all(|section| !section.items.is_empty()));
+        assert!(
+            sections
+                .iter()
+                .any(|section| section.heading.contains("新功能"))
+        );
         for release in &releases {
+            assert!(release.date.is_some(), "{}", release.version);
             assert!(!release.sections.is_empty(), "{}", release.version);
+            assert!(
+                release
+                    .sections
+                    .iter()
+                    .all(|section| !section.items.is_empty()),
+                "{}",
+                release.version
+            );
         }
+    }
+
+    fn version_tuple(version: &str) -> (u32, u32, u32) {
+        let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+        (
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        )
     }
 
     #[test]
