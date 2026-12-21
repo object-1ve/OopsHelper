@@ -4,6 +4,7 @@
 use gpui::{Context, Div, FontWeight, Render, Window, div, prelude::*, px, rgb};
 
 use super::OopsHelper;
+use super::widgets::breathing_dot;
 use crate::theme;
 
 impl OopsHelper {
@@ -166,7 +167,15 @@ impl OopsHelper {
             .border_color(rgb(theme::BORDER))
             .text_size(px(11.))
             .text_color(rgb(theme::TEXT_MUTED))
-            .child(div().flex_none().child(left))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(breathing_dot())
+                    .child(left),
+            )
             .child(div().min_w(px(0.)).overflow_hidden().child(right))
     }
 

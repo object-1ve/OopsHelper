@@ -1,6 +1,10 @@
 //! Small shared UI and pure helper functions for the app views.
 
-use gpui::{Div, FontWeight, div, prelude::*, px, rgb, rgba};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, Div, FontWeight, bounce, div, ease_in_out, prelude::*, px, rgb, rgba,
+};
 
 use crate::forge::Issue;
 use crate::omp::RunStatus;
@@ -130,6 +134,35 @@ pub(super) fn state_dot(state: &str) -> Div {
         .items_center()
         .justify_center()
         .child(div().size(px(3.)).rounded_full().bg(rgb(color)))
+}
+
+/// Subtle black↔white breathing dot shown in the status bar to signal the app
+/// is alive. The border keeps the white phase visible on the light surface.
+pub(super) fn breathing_dot() -> impl IntoElement {
+    const DARK: u32 = theme::TEXT;
+    const LIGHT: u32 = 0xFFFFFF;
+    let mix = move |t: f32, shift: u32| {
+        let from = ((DARK >> shift) & 0xFF) as f32;
+        let to = ((LIGHT >> shift) & 0xFF) as f32;
+        ((from + (to - from) * t).round() as u32) << shift
+    };
+    div()
+        .flex_none()
+        .size(px(7.))
+        .rounded_full()
+        .border_1()
+        .border_color(rgb(theme::BORDER))
+        .bg(rgb(DARK))
+        .with_animation(
+            "status-breathing-dot",
+            Animation::new(Duration::from_millis(2200))
+                .repeat()
+                .with_easing(bounce(ease_in_out)),
+            move |dot, delta| {
+                let color = mix(delta, 16) | mix(delta, 8) | mix(delta, 0);
+                dot.bg(rgb(color))
+            },
+        )
 }
 
 pub(super) fn state_badge(state: &str) -> Div {
