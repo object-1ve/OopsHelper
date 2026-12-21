@@ -3,6 +3,7 @@ name = "oops-helper"
 version = "0.1.0"
 edition = "2024"
 description = "OopsHelper — native GPUI desktop client for browsing GitHub issues"
+license-file = "LICENSE"
 
 [[bin]]
 name = "OopsHelper"

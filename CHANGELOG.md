@@ -4,6 +4,7 @@
 
 ### ✨ 新功能
 
+- **开源协议**：采用 MIT + NO CLAUDE License (MITNC-1.0)，详见 [LICENSE](LICENSE)
 - **Issue 浏览**：支持从 GitHub / GitLab / Gitee 仓库拉取 issue，支持 `Open` / `Closed` / `All` 筛选、按标题 / 编号 / 作者 / 标签过滤，以及正文、标签与时间详情
 - **omp RPC 自动修复**：把 issue 派发给本地 [omp](https://github.com/earendil-works/pi)（`--mode rpc`），实时展示工具调用与回复，支持停止、暂停、继续修复同一会话与重启后自动恢复
 - **发布到代码托管平台**：在 GitHub / GitLab / Gitee 仓库中把 `oopshelper/issue-<N>` 分支合并到主分支，创建并推送下一个 `v*` 标签（触发仓库的打包 Action），回复 issue（附带 commit hash 与标签）并可关闭 issue

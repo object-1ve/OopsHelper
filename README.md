@@ -3,6 +3,7 @@
 原生 GPUI 桌面客户端：浏览 GitHub / GitLab / Gitee 的 Issue，交给本地 [omp](https://github.com/earendil-works/pi) 自动修复，并在确认后一键发布。
 
 [![Build and Release](https://github.com/object-1ve/OopsHelper/actions/workflows/release.yml/badge.svg)](https://github.com/object-1ve/OopsHelper/actions/workflows/release.yml)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 
 ## 功能特性
 
@@ -189,6 +190,10 @@ cargo build --release
 - **提示本地仓库路径无效**：路径必须存在且是 Git 仓库根目录（包含 `.git`），不要填写子目录或文件路径。
 - **发布失败**：常见原因包括本地有未提交修改、主分支与 `origin` 分叉无法快进、修复分支不存在、本地已存在指向其他提交的同名标签、Token 缺少推送或 issue 写权限。解决后重新点击发布即可，已完成的合并 / 标签 / 回复会复用。
 - **GitLab 嵌套群组**：支持 `gitlab.com/group/sub/repo` 形式，也支持直接粘贴 GitLab 仓库 URL（会去掉 `/-/issues` 等后缀）。
+
+## 许可证
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](https://github.com/the-shop/mitnc)，详见 [LICENSE](LICENSE)。
 
 ## 更新日志
 

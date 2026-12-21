@@ -110,6 +110,8 @@ jobs:
           New-Item -ItemType Directory -Path dist, dist/portable -Force | Out-Null
           Copy-Item -LiteralPath $exe -Destination "dist/OopsHelper-$($env:VERSION)-windows-x64.exe"
           Copy-Item -LiteralPath $exe -Destination dist/portable/OopsHelper.exe
+          Copy-Item -LiteralPath "LICENSE" -Destination dist/portable/LICENSE
+          Copy-Item -LiteralPath "LICENSE" -Destination dist/LICENSE
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $portable = (Resolve-Path -LiteralPath dist/portable).Path
@@ -168,6 +170,7 @@ jobs:
           files: |
             dist/OopsHelper-*-windows-x64.exe
             dist/OopsHelper-*-windows-x64-portable.zip
+            dist/LICENSE
             dist/SHA256SUMS.txt
             dist/latest.json
           generate_release_notes: true
