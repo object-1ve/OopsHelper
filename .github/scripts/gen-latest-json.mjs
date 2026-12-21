@@ -4,7 +4,7 @@
  *
  * Usage: node .github/scripts/gen-latest-json.mjs <tag> <distDir> [notesFile]
  *   <tag>        version tag, e.g. v0.1.1
- *   <distDir>    directory containing OopsHelper.exe (latest.json is written here)
+ *   <distDir>    directory containing OopsHelper-<version>-windows-x64.exe (latest.json is written here)
  *   [notesFile]  optional release notes markdown included as `notes`
  *
  * The in-app updater fetches
@@ -30,7 +30,8 @@ function main() {
     console.error(`非法版本号: "${rawTag}"`);
     process.exit(1);
   }
-  const exePath = join(distDir, "OopsHelper.exe");
+  const exeName = `OopsHelper-${version}-windows-x64.exe`;
+  const exePath = join(distDir, exeName);
   if (!existsSync(exePath)) {
     console.error(`缺少更新包: ${exePath}`);
     process.exit(1);
@@ -45,7 +46,7 @@ function main() {
     notes,
     assets: {
       "windows-x86_64": {
-        url: `https://github.com/${OWNER}/${REPO}/releases/download/${rawTag}/OopsHelper.exe`,
+        url: `https://github.com/${OWNER}/${REPO}/releases/download/${rawTag}/${exeName}`,
         sha256,
         size: statSync(exePath).size,
       },

@@ -85,7 +85,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
           Remove-Item -LiteralPath dist -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Path dist, dist/portable -Force | Out-Null
-          Copy-Item -LiteralPath $exe -Destination dist/OopsHelper.exe
+          Copy-Item -LiteralPath $exe -Destination "dist/OopsHelper-$($env:VERSION)-windows-x64.exe"
           Copy-Item -LiteralPath $exe -Destination dist/portable/OopsHelper.exe
 
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -132,7 +132,7 @@ jobs:
           name: ${{ github.ref_name }}
           body_path: release_body.md
           files: |
-            dist/OopsHelper.exe
+            dist/OopsHelper-*-windows-x64.exe
             dist/OopsHelper-*-windows-x64.zip
             dist/SHA256SUMS.txt
             dist/latest.json
