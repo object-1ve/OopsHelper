@@ -148,9 +148,6 @@ impl OopsHelper {
                     self.poll_interval_secs
                 ));
             }
-            if let Some((remaining, limit)) = self.rate {
-                parts.push(format!("API {remaining}/{limit}"));
-            }
             if let Some(time) = &self.last_loaded {
                 parts.push(format!("更新于 {time}"));
             }

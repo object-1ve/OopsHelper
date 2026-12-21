@@ -272,7 +272,6 @@ impl OopsHelper {
                 self.poll_failures = 0;
                 self.poll_error = None;
                 self.error = None;
-                self.apply_rate(&data);
                 if let Some(etag) = data.etag.clone() {
                     self.poll_etags
                         .insert((request.repo.clone(), request.state.clone()), etag);

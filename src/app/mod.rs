@@ -40,7 +40,7 @@ use std::time::Instant;
 use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, Subscription, point, prelude::*, px};
 use serde::{Deserialize, Serialize};
 
-use crate::forge::{self, FetchResult, Issue, IssueNumber, Platform};
+use crate::forge::{self, Issue, IssueNumber, Platform};
 use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
 use crate::updater;
@@ -371,7 +371,6 @@ pub struct OopsHelper {
     error: Option<String>,
     has_more: bool,
     page: u32,
-    rate: Option<(u32, u32)>,
     last_loaded: Option<String>,
 
     list_scroll: ScrollHandle,
@@ -524,7 +523,6 @@ impl OopsHelper {
             error: None,
             has_more: false,
             page: 1,
-            rate: None,
             last_loaded: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -562,12 +560,6 @@ impl OopsHelper {
 
     pub(super) fn current_token_for(&self, repo: &str) -> Option<String> {
         self.token_for_platform(Platform::from_repo(repo))
-    }
-
-    fn apply_rate(&mut self, data: &FetchResult) {
-        if let (Some(remaining), Some(limit)) = (data.rate_remaining, data.rate_limit) {
-            self.rate = Some((remaining, limit));
-        }
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -615,7 +607,6 @@ impl OopsHelper {
         self.loading_more = false;
         self.has_more = false;
         self.page = 1;
-        self.rate = None;
         self.poll_etags.remove(&etag_key);
         self.poll_generation = self.poll_generation.wrapping_add(1);
         self.poll_failures = 0;
@@ -645,7 +636,6 @@ impl OopsHelper {
                 this.loading = false;
                 match result {
                     Ok(data) => {
-                        this.apply_rate(&data);
                         if let Some(etag) = data.etag.clone() {
                             this.poll_etags.insert(etag_key, etag);
                         }
@@ -713,7 +703,6 @@ impl OopsHelper {
                 this.loading_more = false;
                 match result {
                     Ok(data) => {
-                        this.apply_rate(&data);
                         this.has_more = data.has_more;
                         this.page = next_page;
                         for issue in data.issues {

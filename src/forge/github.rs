@@ -1,7 +1,7 @@
 //! GitHub REST API v3 client.
 
 
-use super::http::{api_error, build_agent, encode_query, header_string, rate_from_headers};
+use super::http::{api_error, build_agent, encode_query, header_string};
 use super::types::{CommentInfo, FetchResult, Issue, IssueNumber, Platform, RepoRef};
 
 const PLATFORM: Platform = Platform::GitHub;
@@ -52,21 +52,11 @@ pub(super) fn fetch_issues_at(
         .call()
         .map_err(|err| format!("网络请求失败：{err}"))?;
     let status = response.status().as_u16();
-    let rate_remaining = rate_from_headers(
-        response.headers(),
-        &["x-ratelimit-remaining", "ratelimit-remaining"],
-    );
-    let rate_limit = rate_from_headers(
-        response.headers(),
-        &["x-ratelimit-limit", "ratelimit-limit"],
-    );
     let response_etag = header_string(response.headers(), "etag");
     if status == 304 {
         return Ok(FetchResult {
             issues: Vec::new(),
             has_more: false,
-            rate_remaining,
-            rate_limit,
             etag: response_etag.or_else(|| etag.map(str::to_string)),
             not_modified: true,
         });
@@ -88,8 +78,6 @@ pub(super) fn fetch_issues_at(
     Ok(FetchResult {
         issues,
         has_more: fetched >= per_page,
-        rate_remaining,
-        rate_limit,
         etag: response_etag,
         not_modified: false,
     })

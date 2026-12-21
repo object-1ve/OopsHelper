@@ -468,8 +468,6 @@ pub struct Label {
 pub struct FetchResult {
     pub issues: Vec<Issue>,
     pub has_more: bool,
-    pub rate_remaining: Option<u32>,
-    pub rate_limit: Option<u32>,
     /// ETag of the response, for conditional polling (`If-None-Match`).
     pub etag: Option<String>,
     /// True when the server answered 304 Not Modified; `issues` is empty.
