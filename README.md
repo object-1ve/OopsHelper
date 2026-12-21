@@ -42,6 +42,7 @@
 
 从 [Releases](https://github.com/object-1ve/OopsHelper/releases) 下载：
 
+- `OopsHelper-<version>-windows-x64-setup.exe`：NSIS 安装包，按当前用户安装到 `%LOCALAPPDATA%\Programs\OopsHelper`（无需管理员权限），创建开始菜单与桌面快捷方式，并在系统「应用和功能」中注册卸载项；卸载不会删除 `%APPDATA%\OopsHelper` 中的配置与任务记录；
 - `OopsHelper-<version>-windows-x64.exe`：单文件可执行程序，直接运行；
 - `OopsHelper-<version>-windows-x64.zip`：便携 zip；
 - `SHA256SUMS.txt`：发布资产 SHA-256 校验值；
