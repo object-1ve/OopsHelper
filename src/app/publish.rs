@@ -407,6 +407,185 @@ impl OopsHelper {
         }
     }
 
+    /// Start a batch publish for `numbers` in `repo`. Used by both the manual
+    /// confirmation modal and the automatic release scheduler.
+    pub(super) fn start_publish_batch(
+        &mut self,
+        repo: String,
+        numbers: Vec<IssueNumber>,
+        close: bool,
+        auto_release: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(token) = self.current_token_for(&repo) else {
+            let keys: Vec<(String, IssueNumber)> = numbers
+                .iter()
+                .map(|number| (repo.clone(), number.clone()))
+                .collect();
+            self.publish_token_missing(&keys);
+            if auto_release {
+                self.auto_release_in_flight = false;
+                self.auto_release_last_attempt = Some(std::time::Instant::now());
+                self.auto_release_error = Some(format!(
+                    "自动发版需要 {} Token：请在设置中填写 {} Token 或设置 {} 环境变量。",
+                    Platform::from_repo(&repo).label(),
+                    Platform::from_repo(&repo).label(),
+                    Platform::from_repo(&repo).token_env()
+                ));
+            }
+            cx.notify();
+            return false;
+        };
+
+        // Owned snapshot of every publishable item in this batch.
+        let mut batch_items: Vec<(IssueNumber, String, Option<u64>)> = Vec::new();
+        let mut repo_dir: Option<PathBuf> = None;
+        for number in &numbers {
+            let key = (repo.clone(), number.clone());
+            let Some(entry) = self.runs.get(&key) else {
+                continue;
+            };
+            if !Self::run_publishable(entry) {
+                continue;
+            }
+            repo_dir = Some(entry.repo_dir.clone());
+            batch_items.push((number.clone(), entry.final_answer.clone(), entry.comment_id));
+        }
+        let Some(repo_dir) = repo_dir else {
+            if auto_release {
+                self.auto_release_in_flight = false;
+            }
+            return false;
+        };
+        if batch_items.is_empty() {
+            if auto_release {
+                self.auto_release_in_flight = false;
+            }
+            return false;
+        }
+        for (number, _, _) in &batch_items {
+            if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
+                entry.publishing = true;
+                entry.publish_error = None;
+            }
+        }
+        self.persist_runs(true);
+        cx.notify();
+        let repo_bg = repo.clone();
+        let batch_numbers: Vec<IssueNumber> = batch_items
+            .iter()
+            .map(|(number, _, _)| number.clone())
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let items: Vec<PublishItem<'_>> = batch_items
+                        .iter()
+                        .map(|(number, answer, existing)| PublishItem {
+                            number: number.clone(),
+                            final_answer: answer,
+                            existing_comment_id: *existing,
+                        })
+                        .collect();
+                    publish::publish_batch(&PublishBatchRequest {
+                        repo: &repo_bg,
+                        repo_dir: &repo_dir,
+                        items,
+                        token: &token,
+                        close_issues: close,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let released_tag = match &result {
+                    Ok(outcome) => Some(outcome.tag.clone()),
+                    Err(err) => err.progress.tag.clone(),
+                };
+                match result {
+                    Ok(outcome) => {
+                        for item in &outcome.items {
+                            let key = (repo.clone(), item.number.clone());
+                            this.apply_publish_progress(
+                                &key,
+                                EntryProgress {
+                                    base_branch: Some(outcome.base_branch.clone()),
+                                    commit_hash: Some(item.commit_hash.clone()),
+                                    tag: Some(outcome.tag.clone()),
+                                    comment: Some(item.comment.clone()),
+                                    closed: item.closed,
+                                },
+                            );
+                            if let Some(entry) = this.runs.get_mut(&key) {
+                                entry.publish_error = None;
+                            }
+                            this.batch_selected.remove(&item.number);
+                        }
+                        for number in &batch_numbers {
+                            if let Some(entry) =
+                                this.runs.get_mut(&(repo.clone(), number.clone()))
+                            {
+                                entry.publishing = false;
+                            }
+                        }
+                        if auto_release {
+                            this.auto_release_in_flight = false;
+                            this.auto_release_last_attempt = None;
+                            this.auto_release_error = None;
+                        }
+                    }
+                    Err(err) => {
+                        let base = err.progress.base_branch.clone();
+                        let tag = err.progress.tag.clone();
+                        for item in &err.progress.items {
+                            let key = (repo.clone(), item.number.clone());
+                            this.apply_publish_progress(
+                                &key,
+                                EntryProgress {
+                                    base_branch: base.clone(),
+                                    commit_hash: item.commit_hash.clone(),
+                                    tag: tag.clone(),
+                                    comment: item.comment.clone(),
+                                    closed: item.closed,
+                                },
+                            );
+                        }
+                        // Mark every unfinished item (comment missing, or close
+                        // missing when requested) with the failure message.
+                        for number in &batch_numbers {
+                            let key = (repo.clone(), number.clone());
+                            let unfinished = this.runs.get(&key).is_some_and(|entry| {
+                                entry.comment_url.is_none()
+                                    || (close && entry.closed_at.is_none())
+                            });
+                            if let Some(entry) = this.runs.get_mut(&key) {
+                                entry.publishing = false;
+                                if unfinished {
+                                    entry.publish_error = Some(err.message.clone());
+                                }
+                            }
+                        }
+                        if auto_release {
+                            this.auto_release_in_flight = false;
+                            this.auto_release_last_attempt = Some(std::time::Instant::now());
+                            this.auto_release_error = Some(err.message.clone());
+                        }
+                    }
+                }
+                // A pushed tag counts as the last release even if commenting or
+                // closing an issue failed afterwards.
+                if released_tag.is_some() {
+                    this.last_release_at
+                        .insert(repo.clone(), super::release::now_unix_secs());
+                    this.save_config(cx);
+                }
+                this.persist_runs(true);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
     /// Execute the confirmed publish / close action (single or batch).
     pub(super) fn confirm_publish(&mut self, cx: &mut Context<Self>) {
         let Some(confirm) = self.publish_confirm.take() else {
@@ -494,125 +673,7 @@ impl OopsHelper {
                 .detach();
             }
             PublishAction::Publish { close } => {
-                // Owned snapshot of every publishable item in this batch.
-                let mut batch_items: Vec<(IssueNumber, String, Option<u64>)> = Vec::new();
-                let mut repo_dir: Option<PathBuf> = None;
-                for number in &numbers {
-                    let key = (repo.clone(), number.clone());
-                    let Some(entry) = self.runs.get(&key) else {
-                        continue;
-                    };
-                    if !Self::run_publishable(entry) {
-                        continue;
-                    }
-                    repo_dir = Some(entry.repo_dir.clone());
-                    batch_items.push((number.clone(), entry.final_answer.clone(), entry.comment_id));
-                }
-                let Some(repo_dir) = repo_dir else {
-                    return;
-                };
-                if batch_items.is_empty() {
-                    return;
-                }
-                for (number, _, _) in &batch_items {
-                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
-                        entry.publishing = true;
-                        entry.publish_error = None;
-                    }
-                }
-                self.persist_runs(true);
-                cx.notify();
-                let repo_bg = repo.clone();
-                let batch_numbers: Vec<IssueNumber> = batch_items
-                    .iter()
-                    .map(|(number, _, _)| number.clone())
-                    .collect();
-                cx.spawn(async move |this, cx| {
-                    let result = cx
-                        .background_spawn(async move {
-                            let items: Vec<PublishItem<'_>> = batch_items
-                                .iter()
-                                .map(|(number, answer, existing)| PublishItem {
-                                    number: number.clone(),
-                                    final_answer: answer,
-                                    existing_comment_id: *existing,
-                                })
-                                .collect();
-                            publish::publish_batch(&PublishBatchRequest {
-                                repo: &repo_bg,
-                                repo_dir: &repo_dir,
-                                items,
-                                token: &token,
-                                close_issues: close,
-                            })
-                        })
-                        .await;
-                    let _ = this.update(cx, |this, cx| {
-                        match result {
-                            Ok(outcome) => {
-                                for item in &outcome.items {
-                                    let key = (repo.clone(), item.number.clone());
-                                    this.apply_publish_progress(
-                                        &key,
-                                        EntryProgress {
-                                            base_branch: Some(outcome.base_branch.clone()),
-                                            commit_hash: Some(item.commit_hash.clone()),
-                                            tag: Some(outcome.tag.clone()),
-                                            comment: Some(item.comment.clone()),
-                                            closed: item.closed,
-                                        },
-                                    );
-                                    if let Some(entry) = this.runs.get_mut(&key) {
-                                        entry.publish_error = None;
-                                    }
-                                    this.batch_selected.remove(&item.number);
-                                }
-                                for number in &batch_numbers {
-                                    if let Some(entry) =
-                                        this.runs.get_mut(&(repo.clone(), number.clone()))
-                                    {
-                                        entry.publishing = false;
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                let base = err.progress.base_branch.clone();
-                                let tag = err.progress.tag.clone();
-                                for item in &err.progress.items {
-                                    let key = (repo.clone(), item.number.clone());
-                                    this.apply_publish_progress(
-                                        &key,
-                                        EntryProgress {
-                                            base_branch: base.clone(),
-                                            commit_hash: item.commit_hash.clone(),
-                                            tag: tag.clone(),
-                                            comment: item.comment.clone(),
-                                            closed: item.closed,
-                                        },
-                                    );
-                                }
-                                // Mark every unfinished item (comment missing, or close
-                                // missing when requested) with the failure message.
-                                for number in &batch_numbers {
-                                    let key = (repo.clone(), number.clone());
-                                    let unfinished = this.runs.get(&key).is_some_and(|entry| {
-                                        entry.comment_url.is_none()
-                                            || (close && entry.closed_at.is_none())
-                                    });
-                                    if let Some(entry) = this.runs.get_mut(&key) {
-                                        entry.publishing = false;
-                                        if unfinished {
-                                            entry.publish_error = Some(err.message.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        this.persist_runs(true);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                self.start_publish_batch(repo, numbers, close, false, cx);
             }
         }
     }

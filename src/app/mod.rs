@@ -21,6 +21,7 @@ mod markdown;
 mod persistence;
 mod poll;
 mod publish;
+mod release;
 mod runs;
 mod settings;
 mod shell;
@@ -47,6 +48,10 @@ use crate::updater;
 
 use self::persistence::{load_config, load_persisted_runs, validate_local_repo};
 use self::poll::{clamp_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS};
+use self::release::{
+    normalize_release_interval_secs, normalize_release_min_commits,
+    DEFAULT_AUTO_RELEASE_INTERVAL_SECS, DEFAULT_AUTO_RELEASE_MIN_COMMITS,
+};
 use self::settings::SettingsTab;
 use self::update::UpdateStage;
 use self::widgets::{issue_matches, now_hms};
@@ -166,6 +171,18 @@ struct SavedConfig {
     /// Active-window issue poll interval in seconds (10–3600, default 60).
     #[serde(default)]
     poll_interval_secs: Option<u64>,
+    /// Automatic publish toggle and trigger conditions.
+    #[serde(default)]
+    auto_release: Option<bool>,
+    #[serde(default)]
+    auto_release_interval_secs: Option<u64>,
+    #[serde(default)]
+    auto_release_min_commits: Option<u64>,
+    #[serde(default)]
+    auto_release_close: Option<bool>,
+    /// Unix timestamp of the last successful release per normalized repo.
+    #[serde(default)]
+    last_release_at: Option<HashMap<String, u64>>,
     /// GitHub token saved from the settings modal (stored as plain text in config.json).
     #[serde(default)]
     token: Option<String>,
@@ -321,6 +338,8 @@ pub struct OopsHelper {
     repo_dir_input: Entity<TextInput>,
     settings_repo_input: Entity<TextInput>,
     poll_interval_input: Entity<TextInput>,
+    auto_release_interval_input: Entity<TextInput>,
+    auto_release_commits_input: Entity<TextInput>,
     /// Per-repo local path inputs shown in Settings → 仓库, keyed by repo key.
     settings_dir_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     env_tokens: HashMap<Platform, String>,
@@ -340,6 +359,14 @@ pub struct OopsHelper {
     auto_resume: bool,
     auto_poll: bool,
     poll_interval_secs: u64,
+    auto_release: bool,
+    auto_release_interval_secs: u64,
+    auto_release_min_commits: u64,
+    auto_release_close: bool,
+    last_release_at: HashMap<String, u64>,
+    auto_release_in_flight: bool,
+    auto_release_last_attempt: Option<Instant>,
+    auto_release_error: Option<String>,
     window_active: bool,
     poll_generation: u64,
     poll_in_flight: bool,
@@ -454,6 +481,17 @@ impl OopsHelper {
             .poll_interval_secs
             .map(clamp_poll_interval_secs)
             .unwrap_or(DEFAULT_POLL_INTERVAL_SECS);
+        let auto_release = saved.auto_release.unwrap_or(false);
+        let auto_release_interval_secs = saved
+            .auto_release_interval_secs
+            .map(normalize_release_interval_secs)
+            .unwrap_or(DEFAULT_AUTO_RELEASE_INTERVAL_SECS);
+        let auto_release_min_commits = saved
+            .auto_release_min_commits
+            .map(normalize_release_min_commits)
+            .unwrap_or(DEFAULT_AUTO_RELEASE_MIN_COMMITS);
+        let auto_release_close = saved.auto_release_close.unwrap_or(false);
+        let last_release_at = saved.last_release_at.unwrap_or_default();
         let repo_dir_input = cx.new(|cx| {
             TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
         });
@@ -461,6 +499,20 @@ impl OopsHelper {
             TextInput::new(
                 "拉取间隔（秒）",
                 poll_interval_secs.to_string(),
+                cx,
+            )
+        });
+        let auto_release_interval_input = cx.new(|cx| {
+            TextInput::new(
+                "发版间隔（秒，0 表示不按时间触发）",
+                auto_release_interval_secs.to_string(),
+                cx,
+            )
+        });
+        let auto_release_commits_input = cx.new(|cx| {
+            TextInput::new(
+                "待发布 commit 数（0 表示不按数量触发）",
+                auto_release_min_commits.to_string(),
                 cx,
             )
         });
@@ -478,6 +530,8 @@ impl OopsHelper {
             repo_dir_input,
             settings_repo_input,
             poll_interval_input,
+            auto_release_interval_input,
+            auto_release_commits_input,
             settings_dir_inputs: HashMap::new(),
             env_tokens,
             saved_tokens,
@@ -495,6 +549,14 @@ impl OopsHelper {
             auto_resume,
             auto_poll,
             poll_interval_secs,
+            auto_release,
+            auto_release_interval_secs,
+            auto_release_min_commits,
+            auto_release_close,
+            last_release_at,
+            auto_release_in_flight: false,
+            auto_release_last_attempt: None,
+            auto_release_error: None,
             window_active: true,
             poll_generation: 0,
             poll_in_flight: false,

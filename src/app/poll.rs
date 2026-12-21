@@ -158,6 +158,7 @@ impl OopsHelper {
                     .await;
                 let request = match this.update(cx, |this, cx| {
                     let request = this.poll_due();
+                    this.check_auto_release(cx);
                     if this.auto_poll {
                         cx.notify();
                     }

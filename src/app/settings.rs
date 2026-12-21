@@ -1,8 +1,8 @@
 //! Settings modal: left sidebar + main area.
 //!
 //! Tabs: Token (platform token persistence), 仓库 (configured repos), 拉取
-//! (scheduled issue poll interval), 更新 (software update), 关于 (version +
-//! changelog).
+//! (scheduled issue poll interval), 发版 (automatic release), 更新 (software
+//! update), 关于 (version + changelog).
 
 use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
@@ -11,7 +11,12 @@ use super::poll::{
     parse_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS, POLL_INTERVAL_MAX_SECS,
     POLL_INTERVAL_MIN_SECS,
 };
-use super::widgets::field_label;
+use super::release::{
+    format_release_time, now_unix_secs, parse_release_interval_secs, parse_release_min_commits,
+    release_interval_remaining_secs, AUTO_RELEASE_COMMITS_MAX, AUTO_RELEASE_INTERVAL_MAX_SECS,
+    AUTO_RELEASE_INTERVAL_MIN_SECS, AUTO_RELEASE_RETRY_SECS,
+};
+use super::widgets::{field_label, format_duration};
 use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
 use crate::forge::{self, Platform};
@@ -24,15 +29,17 @@ pub(super) enum SettingsTab {
     Tokens,
     Repos,
     Polling,
+    Release,
     Update,
     About,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 5] = [
+    const ALL: [SettingsTab; 6] = [
         SettingsTab::Tokens,
         SettingsTab::Repos,
         SettingsTab::Polling,
+        SettingsTab::Release,
         SettingsTab::Update,
         SettingsTab::About,
     ];
@@ -42,6 +49,7 @@ impl SettingsTab {
             SettingsTab::Tokens => "Token",
             SettingsTab::Repos => "仓库",
             SettingsTab::Polling => "拉取",
+            SettingsTab::Release => "发版",
             SettingsTab::Update => "更新",
             SettingsTab::About => "关于",
         }
@@ -52,6 +60,7 @@ impl SettingsTab {
             SettingsTab::Tokens => "平台 Token",
             SettingsTab::Repos => "代码仓库",
             SettingsTab::Polling => "定时拉取",
+            SettingsTab::Release => "自动发版",
             SettingsTab::Update => "软件更新",
             SettingsTab::About => "关于 OopsHelper",
         }
@@ -62,6 +71,7 @@ impl SettingsTab {
             SettingsTab::Tokens => "settings-tab-tokens",
             SettingsTab::Repos => "settings-tab-repos",
             SettingsTab::Polling => "settings-tab-polling",
+            SettingsTab::Release => "settings-tab-release",
             SettingsTab::Update => "settings-tab-update",
             SettingsTab::About => "settings-tab-about",
         }
@@ -76,6 +86,7 @@ impl OopsHelper {
         self.remember_repo_dir(cx);
         self.sync_settings_dir_inputs(cx);
         self.sync_poll_interval_input(cx);
+        self.sync_auto_release_inputs(cx);
         self.settings_error = None;
         self.settings_open = true;
         cx.notify();
@@ -90,6 +101,7 @@ impl OopsHelper {
         self.settings_error = None;
         self.sync_token_inputs(cx);
         self.sync_poll_interval_input(cx);
+        self.sync_auto_release_inputs(cx);
         cx.notify();
     }
 
@@ -119,6 +131,64 @@ impl OopsHelper {
                 false
             }
         }
+    }
+
+    /// Reset the auto-release inputs to the currently saved values.
+    fn sync_auto_release_inputs(&mut self, cx: &mut Context<Self>) {
+        let interval = self.auto_release_interval_secs.to_string();
+        if self.auto_release_interval_input.read(cx).content() != interval {
+            self.auto_release_interval_input
+                .update(cx, |input, cx| input.set_content(interval, cx));
+        }
+        let commits = self.auto_release_min_commits.to_string();
+        if self.auto_release_commits_input.read(cx).content() != commits {
+            self.auto_release_commits_input
+                .update(cx, |input, cx| input.set_content(commits, cx));
+        }
+    }
+
+    /// Validate and apply the auto-release inputs; keeps the modal open on error.
+    fn apply_auto_release_inputs(&mut self, cx: &mut Context<Self>) -> bool {
+        let interval_raw = self
+            .auto_release_interval_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        let commits_raw = self
+            .auto_release_commits_input
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        let interval = match parse_release_interval_secs(&interval_raw) {
+            Ok(secs) => secs,
+            Err(message) => {
+                self.settings_error = Some(message);
+                cx.notify();
+                return false;
+            }
+        };
+        let min_commits = match parse_release_min_commits(&commits_raw) {
+            Ok(commits) => commits,
+            Err(message) => {
+                self.settings_error = Some(message);
+                cx.notify();
+                return false;
+            }
+        };
+        if interval == 0 && min_commits == 0 {
+            self.settings_error =
+                Some("至少保留一个自动发版触发条件（间隔或待发布 commit 数）".to_string());
+            cx.notify();
+            return false;
+        }
+        self.auto_release_interval_secs = interval;
+        self.auto_release_min_commits = min_commits;
+        self.auto_release_error = None;
+        self.auto_release_last_attempt = None;
+        self.settings_error = None;
+        true
     }
 
     fn sync_token_inputs(&mut self, cx: &mut Context<Self>) {
@@ -248,6 +318,11 @@ impl OopsHelper {
             cx.notify();
             return;
         }
+        if !self.apply_auto_release_inputs(cx) {
+            self.settings_tab = SettingsTab::Release;
+            cx.notify();
+            return;
+        }
         for platform in Platform::ALL {
             let Some(input) = self.token_inputs.get(&platform).cloned() else {
                 continue;
@@ -365,13 +440,14 @@ impl OopsHelper {
             SettingsTab::Tokens => self.render_settings_tokens(cx),
             SettingsTab::Repos => self.render_settings_repos(cx),
             SettingsTab::Polling => self.render_settings_polling(cx),
+            SettingsTab::Release => self.render_settings_release(cx),
             SettingsTab::Update => self.render_settings_update_tab(cx),
             SettingsTab::About => self.render_settings_about(cx),
         };
 
         let footer: Div = if matches!(
             self.settings_tab,
-            SettingsTab::Tokens | SettingsTab::Polling
+            SettingsTab::Tokens | SettingsTab::Polling | SettingsTab::Release
         ) {
             div()
                 .flex()
@@ -695,6 +771,189 @@ impl OopsHelper {
                                 POLL_INTERVAL_MAX_SECS
                             )),
                     ),
+            )
+            .when(self.settings_error.is_some(), |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(self.settings_error.clone().unwrap_or_default()),
+                )
+            })
+    }
+
+    fn render_settings_release(&self, cx: &mut Context<Self>) -> Div {
+        fn checkbox(checked: bool) -> Div {
+            div()
+                .flex_none()
+                .size(px(14.))
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if checked {
+                    rgb(theme::ACCENT_FILL)
+                } else {
+                    rgb(theme::BORDER)
+                })
+                .bg(if checked {
+                    rgb(theme::ACCENT_FILL)
+                } else {
+                    rgb(theme::POPUP)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme::ON_ACCENT))
+                .child(if checked { "✓" } else { "" })
+        }
+
+        let pending = self.publishable_numbers_for_repo().len();
+        let last = self.last_release_at.get(&self.repo).copied();
+        let now = now_unix_secs();
+        let remaining = release_interval_remaining_secs(last, now, self.auto_release_interval_secs);
+        let mut status_lines = vec![format!(
+            "当前仓库：{} · 待发布 {} 个 commit · 上次发版：{}",
+            self.repo,
+            pending,
+            format_release_time(last)
+        )];
+        match remaining {
+            Some(0) => status_lines.push("时间条件：已满足（首次发布或间隔已到）".to_string()),
+            Some(secs) => status_lines.push(format!(
+                "时间条件：还需 {}（{secs} 秒）",
+                format_duration(secs)
+            )),
+            None => status_lines.push("时间条件：未启用".to_string()),
+        }
+        if self.auto_release_min_commits > 0 {
+            status_lines.push(format!(
+                "数量条件：待发布达到 {} 个 commit",
+                self.auto_release_min_commits
+            ));
+        } else {
+            status_lines.push("数量条件：未启用".to_string());
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!(
+                        "开启后，当前仓库存在已修复未发布的 issue 时，满足以下任一条件会自动批量发布（合并修复分支、推送主分支与 v* 标签、回复 issue）；发布失败会等待 {} 秒后再重试。",
+                        AUTO_RELEASE_RETRY_SECS
+                    )),
+            )
+            .child(
+                div()
+                    .id("auto-release-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(4.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_release(cx)))
+                    .child(checkbox(self.auto_release))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT))
+                            .child("开启自动发版"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("距上次发版间隔（秒，0 表示不按时间触发）"))
+                    .child(self.auto_release_interval_input.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!(
+                                "可配置 0 或 {}–{} 秒；无历史发版记录时视为已到期。",
+                                AUTO_RELEASE_INTERVAL_MIN_SECS, AUTO_RELEASE_INTERVAL_MAX_SECS
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("待发布 commit 数达到（0 表示不按数量触发）"))
+                    .child(self.auto_release_commits_input.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!(
+                                "每个已修复未发布的 issue 分支计 1 个待发布 commit，可配置 0 或 1–{}。",
+                                AUTO_RELEASE_COMMITS_MAX
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("auto-release-close-toggle")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(4.))
+                    .py(px(4.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_release_close(cx)))
+                    .child(checkbox(self.auto_release_close))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT))
+                            .child("自动发版后关闭对应 issue"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::FRAME))
+                    .children(status_lines.into_iter().map(|line| {
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(17.))
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(line)
+                    }))
+                    .when(self.auto_release_error.is_some(), |element| {
+                        element.child(
+                            div()
+                                .text_size(px(11.))
+                                .line_height(px(17.))
+                                .text_color(rgb(theme::ERROR))
+                                .child(format!(
+                                    "上次自动发版失败：{}",
+                                    self.auto_release_error.clone().unwrap_or_default()
+                                )),
+                        )
+                    }),
             )
             .when(self.settings_error.is_some(), |element| {
                 element.child(

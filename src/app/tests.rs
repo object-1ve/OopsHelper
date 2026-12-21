@@ -3,6 +3,12 @@ use super::poll::{
     clamp_poll_interval_secs, format_poll_countdown, is_rate_limit_error, merge_poll_issues,
     parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_since,
 };
+use super::release::{
+    normalize_release_interval_secs, normalize_release_min_commits, parse_release_interval_secs,
+    parse_release_min_commits, release_interval_remaining_secs, release_trigger,
+    ReleaseTrigger, AUTO_RELEASE_COMMITS_MAX, AUTO_RELEASE_INTERVAL_MAX_SECS,
+    AUTO_RELEASE_INTERVAL_MIN_SECS,
+};
 use super::sidebar::issue_status_hints;
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
@@ -328,12 +334,19 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
         "object-1ve/OopsLauncher".to_string(),
         "D:\\repos\\OopsLauncher".to_string(),
     );
+    let mut last_release_at = std::collections::HashMap::new();
+    last_release_at.insert("object-1ve/OopsEditor".to_string(), 1_700_000_000u64);
     let config = SavedConfig {
         token: Some("ghp_test".into()),
         gitlab_token: Some("glpat_test".into()),
         gitee_token: Some("gitee_test".into()),
         auto_poll: Some(true),
         poll_interval_secs: Some(120),
+        auto_release: Some(true),
+        auto_release_interval_secs: Some(7200),
+        auto_release_min_commits: Some(3),
+        auto_release_close: Some(true),
+        last_release_at: Some(last_release_at),
         repos: Some(vec![
             "object-1ve/OopsEditor".into(),
             "object-1ve/OopsLauncher".into(),
@@ -348,6 +361,16 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(back.gitee_token.as_deref(), Some("gitee_test"));
     assert_eq!(back.auto_poll, Some(true));
     assert_eq!(back.poll_interval_secs, Some(120));
+    assert_eq!(back.auto_release, Some(true));
+    assert_eq!(back.auto_release_interval_secs, Some(7200));
+    assert_eq!(back.auto_release_min_commits, Some(3));
+    assert_eq!(back.auto_release_close, Some(true));
+    assert_eq!(
+        back.last_release_at
+            .as_ref()
+            .and_then(|map| map.get("object-1ve/OopsEditor")),
+        Some(&1_700_000_000)
+    );
     assert_eq!(
         back.repos,
         Some(vec![
@@ -614,6 +637,90 @@ fn auto_dispatch_queue_keeps_smaller_issue_ids_first() {
             ("o/r".to_string(), "20".to_string()),
         ]
     );
+}
+
+#[test]
+fn auto_release_inputs_parse_and_clamp() {
+    assert_eq!(parse_release_interval_secs(" 120 "), Ok(120));
+    assert_eq!(parse_release_interval_secs("0"), Ok(0));
+    assert_eq!(
+        parse_release_interval_secs(&AUTO_RELEASE_INTERVAL_MIN_SECS.to_string()),
+        Ok(AUTO_RELEASE_INTERVAL_MIN_SECS)
+    );
+    assert_eq!(
+        parse_release_interval_secs(&AUTO_RELEASE_INTERVAL_MAX_SECS.to_string()),
+        Ok(AUTO_RELEASE_INTERVAL_MAX_SECS)
+    );
+    assert!(parse_release_interval_secs("59").is_err());
+    assert!(parse_release_interval_secs("2592001").is_err());
+    assert!(parse_release_interval_secs("").is_err());
+    assert!(parse_release_interval_secs("-1").is_err());
+
+    assert_eq!(parse_release_min_commits("0"), Ok(0));
+    assert_eq!(parse_release_min_commits("3"), Ok(3));
+    assert_eq!(
+        parse_release_min_commits(&AUTO_RELEASE_COMMITS_MAX.to_string()),
+        Ok(AUTO_RELEASE_COMMITS_MAX)
+    );
+    assert!(parse_release_min_commits("1001").is_err());
+    assert!(parse_release_min_commits("").is_err());
+    assert!(parse_release_min_commits("abc").is_err());
+
+    assert_eq!(normalize_release_interval_secs(0), 0);
+    assert_eq!(
+        normalize_release_interval_secs(1),
+        AUTO_RELEASE_INTERVAL_MIN_SECS
+    );
+    assert_eq!(
+        normalize_release_interval_secs(u64::MAX),
+        AUTO_RELEASE_INTERVAL_MAX_SECS
+    );
+    assert_eq!(normalize_release_min_commits(5000), AUTO_RELEASE_COMMITS_MAX);
+}
+
+#[test]
+fn auto_release_trigger_uses_interval_or_commit_count() {
+    // Disabled or nothing to publish never triggers.
+    assert_eq!(release_trigger(false, 5, None, 10_000, 60, 1), None);
+    assert_eq!(release_trigger(true, 0, None, 10_000, 60, 1), None);
+
+    // Commit threshold triggers immediately.
+    assert_eq!(
+        release_trigger(true, 3, Some(9_990), 10_000, 3600, 3),
+        Some(ReleaseTrigger::Commits)
+    );
+    // Below the commit threshold: interval triggers once elapsed.
+    assert_eq!(
+        release_trigger(true, 2, Some(9_990), 10_000, 3600, 3),
+        None
+    );
+    assert_eq!(
+        release_trigger(true, 2, Some(10_000 - 3600), 10_000, 3600, 3),
+        Some(ReleaseTrigger::Interval)
+    );
+    // No release history counts as interval-due.
+    assert_eq!(
+        release_trigger(true, 1, None, 10_000, 3600, 3),
+        Some(ReleaseTrigger::Interval)
+    );
+    // Zero disables each condition independently.
+    assert_eq!(release_trigger(true, 1, Some(9_999), 10_000, 0, 3), None);
+    assert_eq!(
+        release_trigger(true, 1, Some(6_400), 10_000, 3600, 0),
+        Some(ReleaseTrigger::Interval)
+    );
+    assert_eq!(release_trigger(true, 1, Some(10_000), 10_000, 0, 0), None);
+
+    assert_eq!(
+        release_interval_remaining_secs(Some(9_000), 10_000, 3600),
+        Some(2600)
+    );
+    assert_eq!(
+        release_interval_remaining_secs(Some(1_000), 10_000, 3600),
+        Some(0)
+    );
+    assert_eq!(release_interval_remaining_secs(None, 10_000, 3600), Some(0));
+    assert_eq!(release_interval_remaining_secs(None, 10_000, 0), None);
 }
 
 #[test]

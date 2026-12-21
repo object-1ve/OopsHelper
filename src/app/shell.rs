@@ -142,6 +142,9 @@ impl OopsHelper {
             if self.auto_dispatch {
                 parts.push("自动派发 ON".to_string());
             }
+            if self.auto_release {
+                parts.push("自动发版 ON".to_string());
+            }
             if let Some(countdown) = self.poll_countdown() {
                 parts.push(format!(
                     "定时拉取 ON（间隔 {} 秒 · {countdown}）",
