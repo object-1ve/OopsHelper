@@ -4,13 +4,13 @@ use super::widgets::{
     tail_lines,
 };
 use super::*;
-use crate::github::{Issue, Label, User};
+use crate::forge::{Issue, IssueNumber, Label, User};
 use crate::omp::RunStatus;
 
 fn sample_issue() -> Issue {
     Issue {
         id: 1,
-        number: 42,
+        number: IssueNumber::from(42),
         title: "Crash on startup".into(),
         body: None,
         state: "open".into(),
@@ -196,7 +196,7 @@ fn persisted_active_runs_become_paused_on_restart() {
     assert_eq!(loaded.len(), 2);
     let (repo, number, running) = &loaded[0];
     assert_eq!(repo, "o/r");
-    assert_eq!(*number, 42);
+    assert_eq!(number.as_str(), "42");
     assert_eq!(running.status, RunStatus::Paused);
     assert_eq!(
         running.session_id.as_deref(),
@@ -287,6 +287,8 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     );
     let config = SavedConfig {
         token: Some("ghp_test".into()),
+        gitlab_token: Some("glpat_test".into()),
+        gitee_token: Some("gitee_test".into()),
         repos: Some(vec![
             "object-1ve/OopsEditor".into(),
             "object-1ve/OopsLauncher".into(),
@@ -297,6 +299,8 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     let text = serde_json::to_string(&config).unwrap();
     let back: SavedConfig = serde_json::from_str(&text).unwrap();
     assert_eq!(back.token.as_deref(), Some("ghp_test"));
+    assert_eq!(back.gitlab_token.as_deref(), Some("glpat_test"));
+    assert_eq!(back.gitee_token.as_deref(), Some("gitee_test"));
     assert_eq!(
         back.repos,
         Some(vec![
@@ -370,15 +374,21 @@ fn repo_list_normalizes_dedupes_and_includes_current() {
             "https://github.com/object-1ve/OopsLauncher".into(),
             "object-1ve/OopsEditor/".into(),
             "object-1ve/OopsLauncher".into(),
+            "https://gitlab.com/group/project".into(),
+            "https://gitee.com/owner/repo".into(),
             "not a repo".into(),
         ],
         "object-1ve/OopsEditor",
     );
+    assert!(repos.contains(&"gitlab.com/group/project".to_string()));
+    assert!(repos.contains(&"gitee.com/owner/repo".to_string()));
     assert_eq!(
         repos,
         vec![
             "object-1ve/OopsLauncher".to_string(),
-            "object-1ve/OopsEditor".to_string()
+            "object-1ve/OopsEditor".to_string(),
+            "gitlab.com/group/project".to_string(),
+            "gitee.com/owner/repo".to_string()
         ]
     );
 

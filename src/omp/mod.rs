@@ -1,4 +1,4 @@
-//! Dispatch GitHub issues to the local `omp` CLI through its RPC mode.
+//! Dispatch forge issues to the local `omp` CLI through its RPC mode.
 //!
 //! Each run owns an `omp --mode rpc` child on a stable `--session-id`, streams
 //! JSONL events into a bounded in-memory transcript and a full log file, and
@@ -26,6 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::forge::Platform;
 
 pub use prompt::{build_prompt, build_resume_prompt, extract_image_urls};
 use rpc::{append_bounded, append_text_bounded, handle_frame, strip_ansi};
@@ -348,7 +350,7 @@ fn spawn_stderr_reader(reader: impl Read + Send + 'static, shared: Arc<RunShared
     });
 }
 
-fn prompt_frame(prompt: &str, images: &[crate::github::DownloadedImage]) -> String {
+fn prompt_frame(prompt: &str, images: &[crate::forge::DownloadedImage]) -> String {
     let mut frame = serde_json::json!({
         "id": PROMPT_REQUEST_ID,
         "type": "prompt",
@@ -386,6 +388,7 @@ pub fn spawn_run(
     append_log: bool,
     prior_output: Option<&str>,
     image_urls: Vec<String>,
+    image_platform: Platform,
     token: Option<String>,
 ) -> Result<RunControl, String> {
     let mut command = Command::new(program);
@@ -539,7 +542,7 @@ pub fn spawn_run(
                 if cancelled.load(Ordering::SeqCst) {
                     return;
                 }
-                match crate::github::download_image(url, token.as_deref()) {
+                match crate::forge::download_image_for(image_platform, url, token.as_deref()) {
                     Ok(image) => {
                         shared.emit_line(&format!(
                             "[图片] 已下载 {url}（{}，{} KB）",

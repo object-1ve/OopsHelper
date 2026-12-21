@@ -1,12 +1,12 @@
 use super::prompt::{MAX_BODY_CHARS, MAX_ISSUE_IMAGES};
 use super::rpc::{MAX_OUTPUT_BYTES, append_bounded, handle_frame, strip_ansi};
 use super::*;
-use crate::github::{Issue, Label, User};
+use crate::forge::{Issue, IssueNumber, Label, User};
 
 fn sample_issue(body: Option<&str>) -> Issue {
     Issue {
         id: 7,
-        number: 42,
+        number: IssueNumber::from(42),
         title: "Crash on startup".into(),
         body: body.map(str::to_string),
         state: "open".into(),
@@ -75,7 +75,7 @@ fn prompt_mentions_attached_images() {
 
 #[test]
 fn prompt_frame_attaches_images_as_base64_blocks() {
-    let image = crate::github::DownloadedImage {
+    let image = crate::forge::DownloadedImage {
         mime: "image/png".into(),
         base64: "aGVsbG8=".into(),
         bytes: 5,

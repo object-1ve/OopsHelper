@@ -7,7 +7,7 @@ use gpui::{Context, Window};
 
 use super::persistence::artifact_paths;
 use super::{OopsHelper, RunEntry};
-use crate::github::Issue;
+use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::{self, RunControl, RunStatus};
 
 /// Runs that keep a persisted omp session and can be continued in place.
@@ -72,7 +72,7 @@ impl OopsHelper {
         if self.shutting_down {
             return;
         }
-        let mut keys: Vec<(String, u64)> = self
+        let mut keys: Vec<(String, IssueNumber)> = self
             .runs
             .iter()
             .filter(|(_, entry)| entry.status == RunStatus::Paused)
@@ -107,7 +107,7 @@ impl OopsHelper {
         }
     }
 
-    pub(super) fn resume_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+    pub(super) fn resume_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
         let key = (self.repo.clone(), number);
         let Some(entry) = self.runs.get_mut(&key) else {
             return;
@@ -156,7 +156,7 @@ impl OopsHelper {
             .collect();
         let mut added = 0usize;
         for issue in candidates {
-            let key = (repo.clone(), issue.number);
+            let key = (repo.clone(), issue.number.clone());
             if self.runs.contains_key(&key) {
                 continue;
             }
@@ -172,7 +172,7 @@ impl OopsHelper {
         }
     }
 
-    pub(super) fn dispatch_issue(&mut self, number: u64, cx: &mut Context<Self>) {
+    pub(super) fn dispatch_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
         let Some(issue) = self
             .issues
             .iter()
@@ -181,7 +181,7 @@ impl OopsHelper {
         else {
             return;
         };
-        let key = (self.repo.clone(), number);
+        let key = (self.repo.clone(), number.clone());
         match self.runs.get(&key).map(|entry| entry.status) {
             Some(status) if is_resumable(status) => {
                 self.resume_issue(number, cx);
@@ -212,8 +212,9 @@ impl OopsHelper {
             return;
         }
         let program = self.omp_program.clone();
-        let token = self.current_token();
         while let Some(key) = self.queue.pop_front() {
+            let platform = Platform::from_repo(&key.0);
+            let token = self.token_for_platform(platform);
             let prepared = {
                 let Some(entry) = self.runs.get_mut(&key) else {
                     continue;
@@ -221,7 +222,7 @@ impl OopsHelper {
                 if entry.status != RunStatus::Queued {
                     continue;
                 }
-                let (repo, number) = (key.0.clone(), key.1);
+                let (repo, number) = (key.0.clone(), key.1.clone());
                 let issue = entry.issue.clone();
                 let repo_dir = entry.repo_dir.clone();
                 let resume = entry.started_at.is_some();
@@ -229,7 +230,7 @@ impl OopsHelper {
                     .session_id
                     .get_or_insert_with(omp::new_session_id)
                     .clone();
-                let (prompt_path, log_path) = artifact_paths(&repo, number);
+                let (prompt_path, log_path) = artifact_paths(&repo, &number);
                 let prompt = if resume {
                     omp::build_resume_prompt(&repo, &issue)
                 } else {
@@ -265,6 +266,7 @@ impl OopsHelper {
                     resume,
                     prior_output.as_deref(),
                     image_urls,
+                    platform,
                     token.clone(),
                 ) {
                     Ok(control) => {
@@ -302,7 +304,7 @@ impl OopsHelper {
 
     fn spawn_poll_task(
         &mut self,
-        key: (String, u64),
+        key: (String, IssueNumber),
         control: RunControl,
         cx: &mut Context<Self>,
     ) {
@@ -382,7 +384,7 @@ impl OopsHelper {
         .detach();
     }
 
-    pub(super) fn stop_run(&mut self, number: u64, cx: &mut Context<Self>) {
+    pub(super) fn stop_run(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
         let key = (self.repo.clone(), number);
         let Some(status) = self.runs.get(&key).map(|entry| entry.status) else {
             return;
@@ -420,7 +422,7 @@ impl OopsHelper {
         }
         self.shutting_down = true;
 
-        let queued_keys: Vec<(String, u64)> = self.queue.drain(..).collect();
+        let queued_keys: Vec<(String, IssueNumber)> = self.queue.drain(..).collect();
         for key in queued_keys {
             if let Some(entry) = self.runs.get_mut(&key) {
                 if entry.status == RunStatus::Queued {

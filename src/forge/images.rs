@@ -3,7 +3,8 @@
 
 use base64::Engine as _;
 
-use super::build_agent;
+use super::http::build_agent;
+use super::Platform;
 
 /// Maximum size for a single downloaded issue image.
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -16,26 +17,39 @@ pub struct DownloadedImage {
     pub bytes: usize,
 }
 
-/// True when the URL host belongs to GitHub and may receive the GitHub token.
-pub(super) fn is_github_host(url: &str) -> bool {
+fn host_of(url: &str) -> String {
     let rest = url
         .trim()
         .strip_prefix("https://")
         .or_else(|| url.trim().strip_prefix("http://"))
         .unwrap_or("");
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
+    authority
         .rsplit('@')
         .next()
         .unwrap_or(authority)
         .split(':')
         .next()
         .unwrap_or("")
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// True when the URL host belongs to GitHub and may receive the GitHub token.
+pub(super) fn is_github_host(url: &str) -> bool {
+    let host = host_of(url);
     host == "github.com"
         || host.ends_with(".github.com")
         || host == "githubusercontent.com"
         || host.ends_with(".githubusercontent.com")
+}
+
+fn is_platform_host(platform: Platform, url: &str) -> bool {
+    let host = host_of(url);
+    match platform {
+        Platform::GitHub => is_github_host(url),
+        Platform::GitLab => host == "gitlab.com" || host.ends_with(".gitlab.com"),
+        Platform::Gitee => host == "gitee.com" || host.ends_with(".gitee.com"),
+    }
 }
 
 /// Sniff common web image formats from magic bytes.
@@ -68,11 +82,14 @@ fn resolve_mime(bytes: &[u8], content_type: &str) -> Option<String> {
 
 /// Download one image (blocking; call from a background thread).
 ///
-/// GitHub-hosted URLs receive the token as Bearer auth; ureq drops the
-/// Authorization header on cross-host redirects (`RedirectAuthHeaders::Never`),
-/// so signed CDN URLs (github-production-user-asset-*.s3.amazonaws.com) work
-/// without leaking the token.
-pub fn download_image(url: &str, token: Option<&str>) -> Result<DownloadedImage, String> {
+/// Only URLs hosted by `platform` receive the token as Bearer auth; ureq drops
+/// the Authorization header on cross-host redirects (`RedirectAuthHeaders::Never`),
+/// so signed CDN URLs work without leaking the token.
+pub fn download_image_for(
+    platform: Platform,
+    url: &str,
+    token: Option<&str>,
+) -> Result<DownloadedImage, String> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(format!("不是 http(s) 图片地址：{url}"));
@@ -83,7 +100,7 @@ pub fn download_image(url: &str, token: Option<&str>) -> Result<DownloadedImage,
         .header("Accept", "image/*,*/*;q=0.8")
         .header("User-Agent", "OopsHelper");
     if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
-        if is_github_host(url) {
+        if is_platform_host(platform, url) {
             request = request.header("Authorization", format!("Bearer {token}"));
         }
     }
@@ -93,9 +110,12 @@ pub fn download_image(url: &str, token: Option<&str>) -> Result<DownloadedImage,
     let status = response.status().as_u16();
     if status != 200 {
         let hint = match status {
-            404 => "（图片不存在，或私有仓库附件需要有效的 GitHub Token）",
-            403 => "（无权访问该图片，或 Token 权限不足）",
-            _ => "",
+            404 => format!(
+                "（图片不存在，或私有仓库附件需要有效的 {} Token）",
+                platform.label()
+            ),
+            403 => "（无权访问该图片，或 Token 权限不足）".to_string(),
+            _ => String::new(),
         };
         return Err(format!("HTTP {status}{hint}"));
     }

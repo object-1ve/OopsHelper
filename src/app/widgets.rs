@@ -2,7 +2,7 @@
 
 use gpui::{Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
-use crate::github::Issue;
+use crate::forge::Issue;
 use crate::omp::RunStatus;
 use crate::theme;
 
@@ -109,7 +109,8 @@ pub(super) fn issue_matches(issue: &Issue, query: &str) -> bool {
     if issue.title.to_lowercase().contains(query) {
         return true;
     }
-    if issue.number.to_string().contains(query) || format!("#{}", issue.number).contains(query) {
+    let number = issue.number.as_str().to_lowercase();
+    if number.contains(query) || format!("#{number}").contains(query) {
         return true;
     }
     if issue

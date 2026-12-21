@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::forge::RepoRef;
+
 pub(super) fn detect_base_branch(repo_dir: &Path) -> Result<String, String> {
     if let Ok(reference) = git(repo_dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
     {
@@ -31,7 +33,12 @@ pub(super) fn detect_base_branch(repo_dir: &Path) -> Result<String, String> {
     Err("无法确定主分支（未找到 origin/HEAD、main 或 master）".to_string())
 }
 
-pub(super) fn resolve_tag(repo_dir: &Path, commit: &str, token: &str) -> Result<String, String> {
+pub(super) fn resolve_tag(
+    repo_dir: &Path,
+    commit: &str,
+    repo: &RepoRef,
+    token: &str,
+) -> Result<String, String> {
     // Reuse a `v*` tag already pointing at the merged commit (idempotent retry).
     let existing = git(repo_dir, &["tag", "--points-at", commit, "--list", "v*"])?;
     if let Some(tag) = existing
@@ -46,6 +53,7 @@ pub(super) fn resolve_tag(repo_dir: &Path, commit: &str, token: &str) -> Result<
     let remote_tags = git_net(
         repo_dir,
         &["ls-remote", "--tags", "origin", "refs/tags/v*"],
+        repo,
         token,
     )?;
     let next = next_tag_from_remote_tags(&remote_tags);
@@ -131,14 +139,22 @@ pub(super) fn git(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
     run_git_command(git_command(repo_dir, args), args)
 }
 
-fn git_with_token(repo_dir: &Path, args: &[&str], token: &str) -> Result<String, String> {
-    let credentials = base64_encode(format!("x-access-token:{token}").as_bytes());
+fn git_with_token(
+    repo_dir: &Path,
+    args: &[&str],
+    repo: &RepoRef,
+    token: &str,
+) -> Result<String, String> {
+    let credentials = base64_encode(format!("{}:{token}", repo.git_username()).as_bytes());
     let mut command = git_command(repo_dir, args);
     // Pass the auth header through environment config so the token never shows
     // up in the process command line.
     command
         .env("GIT_CONFIG_COUNT", "1")
-        .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
+        .env(
+            "GIT_CONFIG_KEY_0",
+            format!("http.https://{}/.extraheader", repo.git_host()),
+        )
         .env(
             "GIT_CONFIG_VALUE_0",
             format!("AUTHORIZATION: basic {credentials}"),
@@ -146,7 +162,12 @@ fn git_with_token(repo_dir: &Path, args: &[&str], token: &str) -> Result<String,
     run_git_command(command, args)
 }
 
-pub(super) fn git_net(repo_dir: &Path, args: &[&str], token: &str) -> Result<String, String> {
+pub(super) fn git_net(
+    repo_dir: &Path,
+    args: &[&str],
+    repo: &RepoRef,
+    token: &str,
+) -> Result<String, String> {
     match git(repo_dir, args) {
         Ok(output) => Ok(output),
         Err(first) => {
@@ -154,7 +175,7 @@ pub(super) fn git_net(repo_dir: &Path, args: &[&str], token: &str) -> Result<Str
             if token.is_empty() {
                 return Err(first);
             }
-            match git_with_token(repo_dir, args, token) {
+            match git_with_token(repo_dir, args, repo, token) {
                 Ok(output) => Ok(output),
                 Err(second) => Err(format!("{first}；使用 Token 重试仍失败：{second}")),
             }

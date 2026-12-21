@@ -2,7 +2,7 @@
 
 mod app;
 mod changelog;
-mod github;
+mod forge;
 mod input;
 mod omp;
 mod publish;

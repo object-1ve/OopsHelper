@@ -9,7 +9,7 @@
 //! - `titlebar.rs`: custom titlebar, window buttons, top action bar
 //! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
-//! - `settings.rs`: settings modal (left sidebar: GitHub token, repos, update, about)
+//! - `settings.rs`: settings modal (left sidebar: platform tokens, repos, update, about)
 //! - `update.rs`: in-app software update (check, download, cancel, apply on restart)
 //! - `changelog.rs`: changelog overlay (bundled CHANGELOG.md, opened from settings)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
@@ -38,7 +38,7 @@ use std::time::Instant;
 use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, Subscription, point, prelude::*, px};
 use serde::{Deserialize, Serialize};
 
-use crate::github::{self, FetchResult, Issue};
+use crate::forge::{self, FetchResult, Issue, IssueNumber, Platform};
 use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
 use crate::updater;
@@ -53,7 +53,7 @@ const DEFAULT_REPO: &str = "object-1ve/OopsEditor";
 /// Placeholder defaults used during early development; ignored when loading saved config.
 const LEGACY_DEFAULT_REPOS: [&str; 1] = ["zed-industries/zed"];
 
-/// Effective GitHub token: settings token first, then the `GITHUB_TOKEN` env var.
+/// Effective token: settings token first, then the platform env var.
 fn resolve_token(saved: Option<&str>, env: Option<&str>) -> Option<String> {
     saved
         .map(str::trim)
@@ -64,7 +64,7 @@ fn resolve_token(saved: Option<&str>, env: Option<&str>) -> Option<String> {
 
 fn initial_repo(saved: Option<String>) -> String {
     saved
-        .and_then(|repo| github::normalize_repo(&repo))
+        .and_then(|repo| forge::normalize_repo(&repo))
         .filter(|repo| !LEGACY_DEFAULT_REPOS.contains(&repo.as_str()))
         .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
@@ -79,7 +79,7 @@ fn normalize_repo_dirs(
     let mut dirs = HashMap::new();
     if let Some(saved_dirs) = saved_dirs {
         for (repo, dir) in saved_dirs {
-            if let Some(repo) = github::normalize_repo(&repo) {
+            if let Some(repo) = forge::normalize_repo(&repo) {
                 let dir = dir.trim().to_string();
                 if !dir.is_empty() {
                     dirs.insert(repo, dir);
@@ -98,7 +98,7 @@ fn normalize_repo_dirs(
 fn normalize_repo_list(repos: Vec<String>, current: &str) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::new();
     for repo in repos {
-        if let Some(repo) = github::normalize_repo(&repo) {
+        if let Some(repo) = forge::normalize_repo(&repo) {
             if !normalized.contains(&repo) {
                 normalized.push(repo);
             }
@@ -161,12 +161,16 @@ struct SavedConfig {
     /// GitHub token saved from the settings modal (stored as plain text in config.json).
     #[serde(default)]
     token: Option<String>,
+    #[serde(default)]
+    gitlab_token: Option<String>,
+    #[serde(default)]
+    gitee_token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct PersistedRun {
     repo: String,
-    number: u64,
+    number: IssueNumber,
     issue: Issue,
     repo_dir: String,
     status: RunStatus,
@@ -293,7 +297,7 @@ enum PublishAction {
 struct PublishConfirm {
     repo: String,
     /// Issue numbers covered by this confirmation (one for inline confirms, many for batch).
-    numbers: Vec<u64>,
+    numbers: Vec<IssueNumber>,
     action: PublishAction,
     /// Batch confirms render as a modal overlay; single ones inline in the run card.
     batch: bool,
@@ -301,14 +305,14 @@ struct PublishConfirm {
 
 pub struct OopsHelper {
     repo_input: Entity<TextInput>,
-    token_input: Entity<TextInput>,
+    token_inputs: HashMap<Platform, Entity<TextInput>>,
     filter_input: Entity<TextInput>,
     repo_dir_input: Entity<TextInput>,
     settings_repo_input: Entity<TextInput>,
-    /// Per-repo local path inputs shown in Settings → 仓库, keyed by `owner/repo`.
+    /// Per-repo local path inputs shown in Settings → 仓库, keyed by repo key.
     settings_dir_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
-    env_token: Option<String>,
-    saved_token: Option<String>,
+    env_tokens: HashMap<Platform, String>,
+    saved_tokens: HashMap<Platform, String>,
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_error: Option<String>,
@@ -329,10 +333,10 @@ pub struct OopsHelper {
     dispatch_error: Option<String>,
     publish_confirm: Option<PublishConfirm>,
     /// Issue numbers ticked in the sidebar for batch publish / close (current repo).
-    batch_selected: HashSet<u64>,
-    runs: HashMap<(String, u64), RunEntry>,
-    queue: VecDeque<(String, u64)>,
-    active_run: Option<(String, u64)>,
+    batch_selected: HashSet<IssueNumber>,
+    runs: HashMap<(String, IssueNumber), RunEntry>,
+    queue: VecDeque<(String, IssueNumber)>,
+    active_run: Option<(String, IssueNumber)>,
 
     state_filter: StateFilter,
     repo: String,
@@ -362,7 +366,7 @@ impl OopsHelper {
             Some(raw) => initial_repo(Some(raw)),
             None => saved_repos
                 .iter()
-                .find_map(|repo| github::normalize_repo(repo))
+                .find_map(|repo| forge::normalize_repo(repo))
                 .unwrap_or_else(|| DEFAULT_REPO.to_string()),
         };
         let repos = normalize_repo_list(saved_repos, &repo);
@@ -374,30 +378,53 @@ impl OopsHelper {
             Some("all") => StateFilter::All,
             _ => StateFilter::Open,
         };
-        let env_token = std::env::var("GITHUB_TOKEN")
-            .ok()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty());
-        let saved_token = saved
-            .token
-            .as_deref()
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .map(str::to_string);
+        let mut env_tokens = HashMap::new();
+        for platform in Platform::ALL {
+            if let Ok(token) = std::env::var(platform.token_env()) {
+                let token = token.trim().to_string();
+                if !token.is_empty() {
+                    env_tokens.insert(platform, token);
+                }
+            }
+        }
+        let mut saved_tokens = HashMap::new();
+        let saved_values = [
+            (Platform::GitHub, saved.token.as_deref()),
+            (Platform::GitLab, saved.gitlab_token.as_deref()),
+            (Platform::Gitee, saved.gitee_token.as_deref()),
+        ];
+        for (platform, value) in saved_values {
+            if let Some(token) = value
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(str::to_string)
+            {
+                saved_tokens.insert(platform, token);
+            }
+        }
 
         let repo_input = cx.new(|cx| {
-            TextInput::new("owner/repo 或 GitHub URL", repo.clone(), cx)
-        });
-        let settings_repo_input = cx.new(|cx| {
-            TextInput::new("https://github.com/owner/repo 或 owner/repo", "", cx)
-        });
-        let token_input = cx.new(|cx| {
-            TextInput::new_secret(
-                "ghp_... 或 github_pat_...",
-                saved_token.clone().unwrap_or_default(),
+            TextInput::new(
+                "owner/repo 或 GitHub / GitLab / Gitee 仓库 URL",
+                repo.clone(),
                 cx,
             )
         });
+        let settings_repo_input = cx.new(|cx| {
+            TextInput::new(
+                "github.com/owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo",
+                "",
+                cx,
+            )
+        });
+        let mut token_inputs = HashMap::new();
+        for platform in Platform::ALL {
+            let value = saved_tokens.get(&platform).cloned().unwrap_or_default();
+            let input = cx.new(|cx| {
+                TextInput::new_secret(platform.token_placeholder(), value, cx)
+            });
+            token_inputs.insert(platform, input);
+        }
         let filter_input =
             cx.new(|cx| TextInput::new("筛选标题 / 编号 / 作者 / 标签", "", cx));
         let auto_dispatch = saved.auto_dispatch.unwrap_or(false);
@@ -414,13 +441,13 @@ impl OopsHelper {
 
         let mut this = Self {
             repo_input,
-            token_input,
+            token_inputs,
             filter_input,
             repo_dir_input,
             settings_repo_input,
             settings_dir_inputs: HashMap::new(),
-            env_token,
-            saved_token,
+            env_tokens,
+            saved_tokens,
             settings_open: false,
             settings_tab: SettingsTab::default(),
             settings_error: None,
@@ -482,8 +509,15 @@ impl OopsHelper {
         self.issues.iter().find(|issue| issue.id == id)
     }
 
-    pub(super) fn current_token(&self) -> Option<String> {
-        resolve_token(self.saved_token.as_deref(), self.env_token.as_deref())
+    pub(super) fn token_for_platform(&self, platform: Platform) -> Option<String> {
+        resolve_token(
+            self.saved_tokens.get(&platform).map(String::as_str),
+            self.env_tokens.get(&platform).map(String::as_str),
+        )
+    }
+
+    pub(super) fn current_token_for(&self, repo: &str) -> Option<String> {
+        self.token_for_platform(Platform::from_repo(repo))
     }
 
     fn apply_rate(&mut self, data: &FetchResult) {
@@ -498,8 +532,11 @@ impl OopsHelper {
         }
 
         let raw_repo = self.repo_input.read(cx).content().to_string();
-        let Some(repo) = github::normalize_repo(&raw_repo) else {
-            self.error = Some("请输入合法仓库，例如 owner/repo".to_string());
+        let Some(repo) = forge::normalize_repo(&raw_repo) else {
+            self.error = Some(
+                "请输入合法仓库，例如 owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo"
+                    .to_string(),
+            );
             cx.notify();
             return;
         };
@@ -509,7 +546,7 @@ impl OopsHelper {
         }
 
         let state = self.state_filter.query().to_string();
-        let token = self.current_token();
+        let token = self.current_token_for(&repo);
 
         if repo != self.repo {
             // Persist the previous repo's local directory before swapping inputs.
@@ -542,7 +579,7 @@ impl OopsHelper {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    github::fetch_issues(&repo_for_task, &state, 1, PAGE_SIZE, token.as_deref())
+                    forge::fetch_issues(&repo_for_task, &state, 1, PAGE_SIZE, token.as_deref())
                 })
                 .await;
 
@@ -585,11 +622,11 @@ impl OopsHelper {
         if self.loading || self.loading_more || !self.has_more || self.repo.is_empty() {
             return;
         }
-        let Some(repo) = github::normalize_repo(&self.repo) else {
+        let Some(repo) = forge::normalize_repo(&self.repo) else {
             return;
         };
         let state = self.state_filter.query().to_string();
-        let token = self.current_token();
+        let token = self.current_token_for(&repo);
         let next_page = self.page + 1;
 
         self.loading_more = true;
@@ -599,7 +636,7 @@ impl OopsHelper {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    github::fetch_issues(&repo, &state, next_page, PAGE_SIZE, token.as_deref())
+                    forge::fetch_issues(&repo, &state, next_page, PAGE_SIZE, token.as_deref())
                 })
                 .await;
 

@@ -284,7 +284,7 @@ impl OopsHelper {
                     .px(px(2.))
                     .text_size(px(10.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("输入 owner/repo 或 GitHub URL 后点「拉取 Issues」添加并切换"),
+                    .child("输入 owner/repo 或 GitHub / GitLab / Gitee 仓库 URL 后点「拉取 Issues」添加并切换"),
             )
             .child(div().h(px(2.)))
             .child(fetch_button)
@@ -295,7 +295,7 @@ impl OopsHelper {
                     .px(px(2.))
                     .text_size(px(10.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("GitHub Token 在右上角 ⚙ 设置中配置"),
+                    .child("平台 Token（GitHub / GitLab / Gitee）在右上角 ⚙ 设置中配置"),
             )
             .child(div().h(px(2.)))
             .child(state_tabs)
@@ -344,18 +344,18 @@ impl OopsHelper {
             div().flex().flex_col().pb(px(6.)).children(
                 visible.into_iter().map(|issue| {
                     let issue_id = issue.id;
+                    let issue_number = issue.number.clone();
                     let selected = self.selected_id == Some(issue_id);
                     let author = issue
                         .user
                         .as_ref()
                         .map(|user| user.login.as_str())
                         .unwrap_or("unknown");
-                    let run_entry = self.runs.get(&(self.repo.clone(), issue.number));
+                    let run_entry = self.runs.get(&(self.repo.clone(), issue_number.clone()));
                     let run_status = run_entry.map(|entry| entry.status);
                     let selectable = run_entry.is_some_and(Self::run_publishable)
                         || issue.state == "open";
-                    let batch_checked = self.batch_selected.contains(&issue.number);
-                    let issue_number = issue.number;
+                    let batch_checked = self.batch_selected.contains(&issue_number);
                     let (run_label, run_color) = run_status
                         .map(run_status_style)
                         .unwrap_or(("", theme::TEXT_DIM));
@@ -376,7 +376,7 @@ impl OopsHelper {
                     };
 
                     div()
-                        .id(("issue-row", issue.number))
+                        .id(format!("issue-row-{issue_number}"))
                         .w_full()
                         .px(px(12.))
                         .py(px(9.))
@@ -398,7 +398,7 @@ impl OopsHelper {
                                 .when(selectable, |element| {
                                     element.child(
                                         div()
-                                            .id(("batch-check", issue_number))
+                                            .id(format!("batch-check-{issue_number}"))
                                             .flex_none()
                                             .size(px(14.))
                                             .rounded(px(3.))
@@ -421,7 +421,7 @@ impl OopsHelper {
                                             .child(if batch_checked { "✓" } else { "" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_batch_select(issue_number, cx);
+                                                this.toggle_batch_select(issue_number.clone(), cx);
                                             })),
                                     )
                                 })

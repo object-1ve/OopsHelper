@@ -8,15 +8,16 @@ mod git;
 #[cfg(test)]
 mod tests;
 
+use std::fmt::Display;
 use std::path::Path;
 
-use crate::github::{self, CommentInfo};
+use crate::forge::{self, CommentInfo, IssueNumber, RepoRef};
 
 use self::git::{detect_base_branch, git, git_net, resolve_tag};
 
 /// One issue to include in a publish (single or batch).
 pub struct PublishItem<'a> {
-    pub number: u64,
+    pub number: IssueNumber,
     pub final_answer: &'a str,
     pub existing_comment_id: Option<u64>,
 }
@@ -33,7 +34,7 @@ pub struct PublishBatchRequest<'a> {
 /// results (merged commit / posted comment / closed issue) and retry safely.
 #[derive(Debug, Clone, Default)]
 pub struct PublishItemProgress {
-    pub number: u64,
+    pub number: IssueNumber,
     pub commit_hash: Option<String>,
     pub comment: Option<CommentInfo>,
     pub closed: bool,
@@ -49,7 +50,7 @@ pub struct PublishBatchProgress {
 
 #[derive(Debug)]
 pub struct PublishItemOutcome {
-    pub number: u64,
+    pub number: IssueNumber,
     pub commit_hash: String,
     pub comment: CommentInfo,
     pub closed: bool,
@@ -69,7 +70,7 @@ pub struct PublishBatchError {
 }
 
 pub fn publish_batch(req: &PublishBatchRequest<'_>) -> Result<PublishBatchOutcome, PublishBatchError> {
-    publish_batch_with_api(&github::api_base(), true, req)
+    publish_batch_with_api(&forge::api_base_for_repo(req.repo), true, req)
 }
 
 fn publish_batch_with_api(
@@ -82,7 +83,7 @@ fn publish_batch_with_api(
             .items
             .iter()
             .map(|item| PublishItemProgress {
-                number: item.number,
+                number: item.number.clone(),
                 ..Default::default()
             })
             .collect(),
@@ -93,6 +94,9 @@ fn publish_batch_with_api(
     if req.items.is_empty() {
         return Err(fail(progress, "没有可发布的 issue".to_string()));
     }
+    let Some(repo_ref) = RepoRef::parse(req.repo) else {
+        return Err(fail(progress, format!("无效仓库：{}", req.repo)));
+    };
 
     let repo_dir = req.repo_dir;
     if !repo_dir.is_dir() || !repo_dir.join(".git").exists() {
@@ -139,7 +143,7 @@ fn publish_batch_with_api(
     };
     progress.base_branch = Some(base_branch.clone());
 
-    if let Err(message) = git_net(repo_dir, &["fetch", "origin", "--tags"], req.token) {
+    if let Err(message) = git_net(repo_dir, &["fetch", "origin", "--tags"], &repo_ref, req.token) {
         return Err(fail(progress, format!("同步远端失败：{message}")));
     }
 
@@ -196,7 +200,7 @@ fn publish_batch_with_api(
     };
 
     // One release tag for the whole batch, pointing at the final base HEAD.
-    let tag = match resolve_tag(repo_dir, &final_head, req.token) {
+    let tag = match resolve_tag(repo_dir, &final_head, &repo_ref, req.token) {
         Ok(tag) => tag,
         Err(message) => return Err(fail(progress, message)),
     };
@@ -205,6 +209,7 @@ fn publish_batch_with_api(
     if let Err(message) = git_net(
         repo_dir,
         &["push", "origin", &format!("refs/heads/{base_branch}")],
+        &repo_ref,
         req.token,
     ) {
         return Err(fail(
@@ -215,6 +220,7 @@ fn publish_batch_with_api(
     if let Err(message) = git_net(
         repo_dir,
         &["push", "origin", &format!("refs/tags/{tag}")],
+        &repo_ref,
         req.token,
     ) {
         return Err(fail(progress, format!("推送标签 {tag} 失败：{message}")));
@@ -228,17 +234,17 @@ fn publish_batch_with_api(
             .unwrap_or_default();
         let comment_body = build_comment(
             req.repo,
-            item.number,
+            &item.number,
             &base_branch,
             &commit_hash,
             &tag,
             item.final_answer,
         );
-        let comment = match github::upsert_issue_comment_at(
+        let comment = match forge::upsert_issue_comment_at(
             api_base,
             use_proxy,
             req.repo,
-            item.number,
+            &item.number,
             &comment_body,
             item.existing_comment_id,
             req.token,
@@ -256,7 +262,7 @@ fn publish_batch_with_api(
         let mut closed = false;
         if req.close_issues {
             if let Err(message) =
-                github::close_issue_at(api_base, use_proxy, req.repo, item.number, req.token)
+                forge::close_issue_at(api_base, use_proxy, req.repo, &item.number, req.token)
             {
                 return Err(fail(
                     progress,
@@ -268,7 +274,7 @@ fn publish_batch_with_api(
         }
 
         outcomes.push(PublishItemOutcome {
-            number: item.number,
+            number: item.number.clone(),
             commit_hash,
             comment,
             closed,
@@ -284,7 +290,7 @@ fn publish_batch_with_api(
 
 pub fn build_comment(
     repo: &str,
-    number: u64,
+    number: impl Display,
     base_branch: &str,
     commit_hash: &str,
     tag: &str,
@@ -297,10 +303,20 @@ pub fn build_comment(
     } else {
         summary
     };
+    let number = number.to_string();
+    let repo_ref = RepoRef::parse(repo);
+    let commit_url = repo_ref
+        .as_ref()
+        .map(|repo| repo.commit_url(commit_hash))
+        .unwrap_or_else(|| format!("https://github.com/{repo}/commit/{commit_hash}"));
+    let tag_url = repo_ref
+        .as_ref()
+        .map(|repo| repo.tag_url(tag))
+        .unwrap_or_else(|| format!("https://github.com/{repo}/tree/{tag}"));
     format!(
         "已通过 OopsHelper + omp 完成修复并合并到 `{base_branch}`。\n\n\
-- 提交：`{short}`（https://github.com/{repo}/commit/{commit_hash}）\n\
-- 标签：`{tag}`（https://github.com/{repo}/tree/{tag}）\n\
+- 提交：`{short}`（{commit_url}）\n\
+- 标签：`{tag}`（{tag_url}）\n\
 - 分支：`oopshelper/issue-{number}`\n\n\
 ### 修复总结\n\n{summary}\n"
     )

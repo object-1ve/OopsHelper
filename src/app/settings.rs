@@ -1,7 +1,7 @@
 //! Settings modal: left sidebar + main area.
 //!
-//! Tabs: GitHub (token persistence), 仓库 (configured repos), 更新 (software
-//! update), 关于 (version + changelog).
+//! Tabs: Token (platform token persistence), 仓库 (configured repos), 更新
+//! (software update), 关于 (version + changelog).
 
 use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
@@ -9,14 +9,14 @@ use super::persistence::{config_path, set_repo_dir};
 use super::widgets::field_label;
 use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
-use crate::github;
+use crate::forge::{self, Platform};
 use crate::input::TextInput;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(super) enum SettingsTab {
     #[default]
-    Github,
+    Tokens,
     Repos,
     Update,
     About,
@@ -24,7 +24,7 @@ pub(super) enum SettingsTab {
 
 impl SettingsTab {
     const ALL: [SettingsTab; 4] = [
-        SettingsTab::Github,
+        SettingsTab::Tokens,
         SettingsTab::Repos,
         SettingsTab::Update,
         SettingsTab::About,
@@ -32,7 +32,7 @@ impl SettingsTab {
 
     fn label(self) -> &'static str {
         match self {
-            SettingsTab::Github => "GitHub",
+            SettingsTab::Tokens => "Token",
             SettingsTab::Repos => "仓库",
             SettingsTab::Update => "更新",
             SettingsTab::About => "关于",
@@ -41,8 +41,8 @@ impl SettingsTab {
 
     fn title(self) -> &'static str {
         match self {
-            SettingsTab::Github => "GitHub Token",
-            SettingsTab::Repos => "GitHub 仓库",
+            SettingsTab::Tokens => "平台 Token",
+            SettingsTab::Repos => "代码仓库",
             SettingsTab::Update => "软件更新",
             SettingsTab::About => "关于 OopsHelper",
         }
@@ -50,7 +50,7 @@ impl SettingsTab {
 
     fn id(self) -> &'static str {
         match self {
-            SettingsTab::Github => "settings-tab-github",
+            SettingsTab::Tokens => "settings-tab-tokens",
             SettingsTab::Repos => "settings-tab-repos",
             SettingsTab::Update => "settings-tab-update",
             SettingsTab::About => "settings-tab-about",
@@ -60,9 +60,7 @@ impl SettingsTab {
 
 impl OopsHelper {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
-        let current = self.saved_token.clone().unwrap_or_default();
-        self.token_input
-            .update(cx, |input, cx| input.set_content(current, cx));
+        self.sync_token_inputs(cx);
         self.settings_repo_input
             .update(cx, |input, cx| input.set_content("", cx));
         self.remember_repo_dir(cx);
@@ -79,10 +77,21 @@ impl OopsHelper {
         self.save_config(cx);
         self.settings_open = false;
         self.settings_error = None;
-        let current = self.saved_token.clone().unwrap_or_default();
-        self.token_input
-            .update(cx, |input, cx| input.set_content(current, cx));
+        self.sync_token_inputs(cx);
         cx.notify();
+    }
+
+    fn sync_token_inputs(&mut self, cx: &mut Context<Self>) {
+        for platform in Platform::ALL {
+            let value = self
+                .saved_tokens
+                .get(&platform)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(input) = self.token_inputs.get(&platform).cloned() {
+                input.update(cx, |input, cx| input.set_content(value, cx));
+            }
+        }
     }
 
     /// Ensure every configured repo has a Settings → 仓库 local path input.
@@ -145,10 +154,9 @@ impl OopsHelper {
 
     pub(super) fn add_repo_from_settings(&mut self, cx: &mut Context<Self>) {
         let raw = self.settings_repo_input.read(cx).content().trim().to_string();
-        let Some(repo) = github::normalize_repo(&raw) else {
+        let Some(repo) = forge::normalize_repo(&raw) else {
             self.settings_error = Some(
-                "仓库格式无效：请输入 owner/repo 或 GitHub URL（如 https://github.com/owner/repo）"
-                    .to_string(),
+                "仓库格式无效：请输入 owner/repo 或 GitHub / GitLab / Gitee 仓库 URL".to_string(),
             );
             cx.notify();
             return;
@@ -195,8 +203,17 @@ impl OopsHelper {
     }
 
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
-        let raw = self.token_input.read(cx).content().trim().to_string();
-        self.saved_token = (!raw.is_empty()).then_some(raw);
+        for platform in Platform::ALL {
+            let Some(input) = self.token_inputs.get(&platform).cloned() else {
+                continue;
+            };
+            let raw = input.read(cx).content().trim().to_string();
+            if raw.is_empty() {
+                self.saved_tokens.remove(&platform);
+            } else {
+                self.saved_tokens.insert(platform, raw);
+            }
+        }
         self.save_config(cx);
         self.settings_open = false;
         cx.notify();
@@ -296,13 +313,13 @@ impl OopsHelper {
 
     fn render_settings_main(&self, cx: &mut Context<Self>) -> Div {
         let content: Div = match self.settings_tab {
-            SettingsTab::Github => self.render_settings_github(cx),
+            SettingsTab::Tokens => self.render_settings_tokens(cx),
             SettingsTab::Repos => self.render_settings_repos(cx),
             SettingsTab::Update => self.render_settings_update_tab(cx),
             SettingsTab::About => self.render_settings_about(cx),
         };
 
-        let footer: Div = if self.settings_tab == SettingsTab::Github {
+        let footer: Div = if self.settings_tab == SettingsTab::Tokens {
             div()
                 .flex()
                 .items_center()
@@ -423,38 +440,47 @@ impl OopsHelper {
             )
     }
 
-    fn render_settings_github(&self, _cx: &mut Context<Self>) -> Div {
-        let env_hint = if self.env_token.is_some() {
-            "已检测到环境变量 GITHUB_TOKEN；此处留空时使用环境变量。"
-        } else {
-            "留空时回退到环境变量 GITHUB_TOKEN。"
-        };
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(field_label("GITHUB TOKEN"))
-            .child(self.token_input.clone())
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(18.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child("用于拉取 issue、发布回复和关闭 issue。Token 以明文保存在本机配置文件；留空时使用环境变量 GITHUB_TOKEN。"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(px(18.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child(env_hint),
-            )
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child(Self::config_hint()),
-            )
+    fn render_settings_tokens(&self, _cx: &mut Context<Self>) -> Div {
+        let mut content = div().flex().flex_col().gap(px(14.)).child(
+            div()
+                .text_size(px(11.))
+                .line_height(px(18.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child("Token 用于拉取 issue、发布回复、关闭 issue 和推送代码。各平台 Token 以明文保存在本机配置文件；留空时回退到对应环境变量。"),
+        );
+        for platform in Platform::ALL {
+            let env_name = platform.token_env();
+            let env_hint = if self.env_tokens.contains_key(&platform) {
+                format!("已检测到环境变量 {env_name}；此处留空时使用环境变量。")
+            } else {
+                format!("留空时回退到环境变量 {env_name}。")
+            };
+            let input = self.token_inputs.get(&platform).cloned();
+            let mut section = div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(field_label(platform.token_label()));
+            if let Some(input) = input {
+                section = section.child(input);
+            }
+            content = content.child(
+                section
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(env_hint),
+                    ),
+            );
+        }
+        content.child(
+            div()
+                .text_size(px(10.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(Self::config_hint()),
+        )
     }
 
     fn render_settings_repos(&self, cx: &mut Context<Self>) -> Div {
@@ -467,7 +493,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub 仓库后，可在左侧栏点击标签切换；每个仓库单独保存本地克隆路径。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，可在左侧栏点击标签切换；每个仓库单独保存本地克隆路径。"),
             )
             .child(
                 div()
@@ -610,7 +636,7 @@ impl OopsHelper {
                             .text_size(px(11.))
                             .text_color(rgb(theme::TEXT_MUTED))
                             .child(format!(
-                                "当前版本 v{} · 原生 GPUI GitHub Issues 客户端",
+                                "当前版本 v{} · 原生 GPUI GitHub / GitLab / Gitee Issues 客户端",
                                 changelog::current_version()
                             )),
                     ),

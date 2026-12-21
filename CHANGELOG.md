@@ -4,14 +4,14 @@
 
 ### ✨ 新功能
 
-- **Issue 浏览**：从 GitHub 仓库拉取 issue，支持 `Open` / `Closed` / `All` 筛选、按标题 / 编号 / 作者 / 标签过滤，以及正文、标签与时间详情
+- **Issue 浏览**：支持从 GitHub / GitLab / Gitee 仓库拉取 issue，支持 `Open` / `Closed` / `All` 筛选、按标题 / 编号 / 作者 / 标签过滤，以及正文、标签与时间详情
 - **omp RPC 自动修复**：把 issue 派发给本地 [omp](https://github.com/earendil-works/pi)（`--mode rpc`），实时展示工具调用与回复，支持停止、暂停、继续修复同一会话与重启后自动恢复
-- **发布到 GitHub**：把 `oopshelper/issue-<N>` 分支合并到主分支，创建并推送下一个 `v*` 标签（触发仓库的打包 Action），回复 issue（附带 commit hash 与标签）并可关闭 issue
+- **发布到代码托管平台**：在 GitHub / GitLab / Gitee 仓库中把 `oopshelper/issue-<N>` 分支合并到主分支，创建并推送下一个 `v*` 标签（触发仓库的打包 Action），回复 issue（附带 commit hash 与标签）并可关闭 issue
 - **批量发布与批量关闭**：可一次勾选多个已修复 issue 一起发布，整批只创建一个标签；也支持批量关闭所选 issue
 - **Issue 图片附件**：自动提取正文中的 `<img src>` 与 Markdown 图片，下载后通过 RPC `prompt` 的 `images` 字段随消息发送给 omp
-- **多仓库与本地目录**：可配置并切换多个 GitHub 仓库，每个仓库单独保存本地克隆路径与任务记录；设置「仓库」页可直接为每个仓库填写本地代码库路径
+- **多仓库与本地目录**：可配置并切换多个 GitHub / GitLab / Gitee 仓库，每个仓库单独保存本地克隆路径与任务记录；设置「仓库」页可直接为每个仓库填写本地代码库路径
 - **修复耗时统计**：运行中实时显示已运行时长，结束后显示总耗时，并持久化到 `runs.json`
-- **设置界面**：在标题栏右上角打开设置，采用左侧导航（GitHub / 仓库 / 更新 / 关于）+ 主体区域布局；GitHub Token 保存到本机 `config.json`，支持管理仓库列表
+- **设置界面**：在标题栏右上角打开设置，采用左侧导航（Token / 仓库 / 更新 / 关于）+ 主体区域布局；GitHub / GitLab / Gitee Token 保存到本机 `config.json`（并支持 `GITHUB_TOKEN` / `GITLAB_TOKEN` / `GITEE_TOKEN` 环境变量），支持管理仓库列表
 - **软件更新**：设置「更新」页检查并安装新版本，展示更新说明与下载进度、支持中断，SHA-256 校验后自动重启替换；启动时自动检查并在设置按钮显示提示点
 - **GitHub Actions 发版**：推送 `v*` 标签自动构建 Windows 可执行文件、便携 zip、SHA256SUMS.txt 与 `latest.json`，创建 GitHub Release
 
@@ -19,7 +19,7 @@
 
 - 原生标题栏与窗口按钮：最小化、最大化 / 还原、关闭与设置入口
 - 输入框支持 `Ctrl+V` 与右键菜单粘贴，并带光标闪烁
-- 状态栏显示 GitHub API 配额、当前仓库与加载状态
+- 状态栏显示当前平台 API 配额、当前仓库与加载状态
 - 修复进度、发布结果与批量选择状态持久化，重启后可恢复
 
 ### 🐛 修复

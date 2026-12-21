@@ -1,6 +1,6 @@
-//! Prompt templates handed to omp for fixing and resuming GitHub issues.
+//! Prompt templates handed to omp for fixing and resuming issues.
 
-use crate::github::Issue;
+use crate::forge::{Issue, Platform};
 
 /// Cap for the issue body embedded into the prompt (characters).
 pub(super) const MAX_BODY_CHARS: usize = 60_000;
@@ -162,6 +162,7 @@ pub fn build_prompt(repo: &str, issue: &Issue) -> String {
         truncate_chars(raw_body, MAX_BODY_CHARS)
     };
     let image_count = extract_image_urls(raw_body).len();
+    let platform = Platform::from_repo(repo);
     let image_note = if image_count > 0 {
         format!(
             "\n\n（提示：Issue 正文中的 {image_count} 张图片已作为附件随本条消息一并发送，请直接查看附件中的图片内容，不要尝试用命令行下载需要鉴权的图片链接。）"
@@ -171,7 +172,7 @@ pub fn build_prompt(repo: &str, issue: &Issue) -> String {
     };
 
     format!(
-        "你正在本地仓库中修复一个 GitHub issue：{repo}#{number} — {title}\n\n\
+        "你正在本地仓库中修复一个 {platform} issue：{repo}#{number} — {title}\n\n\
 {context}\n\n\
 ## 任务要求\n\
 1. 先运行 `git status` 确认工作区和当前分支状态；基于当前 HEAD 创建并切换到分支 `oopshelper/issue-{number}`（若该分支已存在则直接切换）。\n\
@@ -182,6 +183,7 @@ pub fn build_prompt(repo: &str, issue: &Issue) -> String {
 6. 完成后用简洁中文总结：问题原因、修改的文件、验证结果。\n\n\
 ## Issue 正文\n{body}{image_note}\n",
         repo = repo,
+        platform = platform.label(),
         number = issue.number,
         title = issue.title,
         context = issue_context(repo, issue),
@@ -192,8 +194,9 @@ pub fn build_prompt(repo: &str, issue: &Issue) -> String {
 
 /// Prompt used when an interrupted session is resumed with `--session-id`.
 pub fn build_resume_prompt(repo: &str, issue: &Issue) -> String {
+    let platform = Platform::from_repo(repo);
     format!(
-        "继续修复 GitHub issue：{repo}#{number} — {title}\n\n\
+        "继续修复 {platform} issue：{repo}#{number} — {title}\n\n\
 {context}\n\n\
 此前的 omp 会话被暂停（OopsHelper 关闭），请不要从头重做：\n\
 1. 先检查 `git status`、当前分支 `oopshelper/issue-{number}` 和已有修改，判断哪些步骤已经完成。\n\
@@ -202,6 +205,7 @@ pub fn build_resume_prompt(repo: &str, issue: &Issue) -> String {
 4. 仍然不要执行 `git push`，不要创建 PR。\n\
 5. 完成后用简洁中文总结：问题原因、修改的文件、验证结果，以及仍未完成的事项（如果有）。\n",
         repo = repo,
+        platform = platform.label(),
         number = issue.number,
         title = issue.title,
         context = issue_context(repo, issue),

@@ -20,7 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::github::build_agent;
+use crate::forge::build_agent;
 
 /// Default updater manifest (attached to every release by the workflow).
 pub const DEFAULT_MANIFEST_URL: &str =

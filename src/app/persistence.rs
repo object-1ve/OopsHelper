@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::Context;
 
 use super::{OopsHelper, PersistedRun, PersistedRuns, RunEntry, SavedConfig};
-use crate::github::Issue;
+use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::RunStatus;
 
 pub(super) fn config_path() -> Option<PathBuf> {
@@ -53,7 +53,7 @@ fn legacy_elapsed_secs(started_at: Option<&str>, finished_at: Option<&str>, outp
     }
 }
 
-pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
+pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, IssueNumber, RunEntry)> {
     let Ok(file) = serde_json::from_str::<PersistedRuns>(text) else {
         return Vec::new();
     };
@@ -103,7 +103,7 @@ pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, u64, RunEntry)> {
         .collect()
 }
 
-pub(super) fn load_persisted_runs() -> Vec<(String, u64, RunEntry)> {
+pub(super) fn load_persisted_runs() -> Vec<(String, IssueNumber, RunEntry)> {
     let Some(path) = runs_path() else {
         return Vec::new();
     };
@@ -143,7 +143,7 @@ pub(super) fn data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-pub(super) fn artifact_paths(repo: &str, number: u64) -> (PathBuf, PathBuf) {
+pub(super) fn artifact_paths(repo: &str, number: &IssueNumber) -> (PathBuf, PathBuf) {
     let base = data_dir();
     let stem = format!("{}_issue-{number}", sanitize_key(repo));
     (
@@ -198,7 +198,9 @@ impl OopsHelper {
             repo_dirs: Some(self.repo_dirs.clone()),
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
-            token: self.saved_token.clone(),
+            token: self.saved_tokens.get(&Platform::GitHub).cloned(),
+            gitlab_token: self.saved_tokens.get(&Platform::GitLab).cloned(),
+            gitee_token: self.saved_tokens.get(&Platform::Gitee).cloned(),
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -225,7 +227,7 @@ impl OopsHelper {
             .iter()
             .map(|((repo, number), entry)| PersistedRun {
                 repo: repo.clone(),
-                number: *number,
+                number: number.clone(),
                 issue: entry.issue.clone(),
                 repo_dir: entry.repo_dir.to_string_lossy().into_owned(),
                 status: entry.status,
@@ -250,7 +252,7 @@ impl OopsHelper {
                 publish_error: entry.publish_error.clone(),
             })
             .collect();
-        runs.sort_by(|a, b| (&a.repo, a.number).cmp(&(&b.repo, b.number)));
+        runs.sort_by(|a, b| (&a.repo, &a.number).cmp(&(&b.repo, &b.number)));
         let file = PersistedRuns { runs };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -292,7 +294,7 @@ impl OopsHelper {
         self.issues.sort_by_key(|issue| {
             match self
                 .runs
-                .get(&(repo.clone(), issue.number))
+                .get(&(repo.clone(), issue.number.clone()))
                 .map(|entry| entry.status)
             {
                 Some(RunStatus::Paused) => 0,

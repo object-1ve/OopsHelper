@@ -8,7 +8,7 @@ use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba
 
 use super::widgets::now_hms;
 use super::{OopsHelper, PublishAction, PublishConfirm, RunEntry};
-use crate::github::{self, CommentInfo};
+use crate::forge::{self, CommentInfo, IssueNumber, Platform};
 use crate::omp::RunStatus;
 use crate::publish::{self, PublishBatchRequest, PublishItem};
 use crate::theme;
@@ -29,26 +29,33 @@ impl OopsHelper {
         entry.status == RunStatus::Done && !entry.publishing && entry.comment_url.is_none()
     }
 
-    fn publish_token_missing(&mut self, keys: &[(String, u64)]) {
+    fn publish_token_missing(&mut self, keys: &[(String, IssueNumber)]) {
+        let platform = keys
+            .first()
+            .map(|(repo, _)| Platform::from_repo(repo))
+            .unwrap_or(Platform::GitHub);
+        let message = format!(
+            "操作需要 {} Token：请在右上角设置中填写 {} Token 或设置 {} 环境变量。",
+            platform.label(),
+            platform.label(),
+            platform.token_env()
+        );
         for key in keys {
             if let Some(entry) = self.runs.get_mut(key) {
-                entry.publish_error = Some(
-                    "操作需要 GitHub Token：请在右上角设置中填写 Token 或设置 GITHUB_TOKEN 环境变量。"
-                        .to_string(),
-                );
+                entry.publish_error = Some(message.clone());
             }
         }
     }
 
-    pub(super) fn begin_publish(&mut self, number: u64, close: bool, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number);
+    pub(super) fn begin_publish(&mut self, number: IssueNumber, close: bool, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number.clone());
         let Some(entry) = self.runs.get(&key) else {
             return;
         };
         if !Self::run_publishable(entry) {
             return;
         }
-        if self.current_token().is_none() {
+        if self.current_token_for(&self.repo).is_none() {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
@@ -62,15 +69,15 @@ impl OopsHelper {
         cx.notify();
     }
 
-    pub(super) fn begin_close_issue(&mut self, number: u64, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number);
+    pub(super) fn begin_close_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
+        let key = (self.repo.clone(), number.clone());
         let Some(entry) = self.runs.get(&key) else {
             return;
         };
         if entry.publishing || entry.closed_at.is_some() {
             return;
         }
-        if self.current_token().is_none() {
+        if self.current_token_for(&self.repo).is_none() {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
@@ -85,8 +92,8 @@ impl OopsHelper {
     }
 
     /// Batch selection: tick / untick an issue in the sidebar.
-    pub(super) fn toggle_batch_select(&mut self, number: u64, cx: &mut Context<Self>) {
-        if !self.batch_selected.insert(number) {
+    pub(super) fn toggle_batch_select(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
+        if !self.batch_selected.insert(number.clone()) {
             self.batch_selected.remove(&number);
         }
         cx.notify();
@@ -105,56 +112,56 @@ impl OopsHelper {
     }
 
     /// Publishable (done, unpublished) runs of the current repo, sorted.
-    pub(super) fn publishable_numbers_for_repo(&self) -> Vec<u64> {
-        let mut numbers: Vec<u64> = self
+    pub(super) fn publishable_numbers_for_repo(&self) -> Vec<IssueNumber> {
+        let mut numbers: Vec<IssueNumber> = self
             .runs
             .iter()
             .filter(|((repo, _), entry)| repo == &self.repo && Self::run_publishable(entry))
-            .map(|((_, number), _)| *number)
+            .map(|((_, number), _)| number.clone())
             .collect();
-        numbers.sort_unstable();
+        numbers.sort();
         numbers
     }
 
     /// Selected issues of the current repo that can be published now.
-    pub(super) fn batch_publishable_numbers(&self) -> Vec<u64> {
-        let mut numbers: Vec<u64> = self
+    pub(super) fn batch_publishable_numbers(&self) -> Vec<IssueNumber> {
+        let mut numbers: Vec<IssueNumber> = self
             .batch_selected
             .iter()
-            .copied()
             .filter(|number| {
                 self.runs
-                    .get(&(self.repo.clone(), *number))
+                    .get(&(self.repo.clone(), (*number).clone()))
                     .is_some_and(Self::run_publishable)
             })
+            .cloned()
             .collect();
-        numbers.sort_unstable();
+        numbers.sort();
         numbers
     }
 
-    pub(super) fn issue_is_open(&self, number: u64) -> bool {
-        if let Some(issue) = self.issues.iter().find(|issue| issue.number == number) {
+    pub(super) fn issue_is_open(&self, number: &IssueNumber) -> bool {
+        if let Some(issue) = self.issues.iter().find(|issue| &issue.number == number) {
             return issue.state == "open";
         }
         self.runs
-            .get(&(self.repo.clone(), number))
+            .get(&(self.repo.clone(), number.clone()))
             .is_some_and(|entry| entry.issue.state == "open")
     }
 
     /// Selected open issues of the current repo that can be closed now.
-    pub(super) fn batch_closable_numbers(&self) -> Vec<u64> {
-        let mut numbers: Vec<u64> = self
+    pub(super) fn batch_closable_numbers(&self) -> Vec<IssueNumber> {
+        let mut numbers: Vec<IssueNumber> = self
             .batch_selected
             .iter()
-            .copied()
             .filter(|number| {
                 self.runs
-                    .get(&(self.repo.clone(), *number))
+                    .get(&(self.repo.clone(), (*number).clone()))
                     .is_some_and(|entry| !entry.publishing && entry.closed_at.is_none())
-                    && self.issue_is_open(*number)
+                    && self.issue_is_open(number)
             })
+            .cloned()
             .collect();
-        numbers.sort_unstable();
+        numbers.sort();
         numbers
     }
 
@@ -163,10 +170,10 @@ impl OopsHelper {
         if numbers.is_empty() {
             return;
         }
-        if self.current_token().is_none() {
-            let keys: Vec<(String, u64)> = numbers
+        if self.current_token_for(&self.repo).is_none() {
+            let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
-                .map(|number| (self.repo.clone(), *number))
+                .map(|number| (self.repo.clone(), number.clone()))
                 .collect();
             self.publish_token_missing(&keys);
             cx.notify();
@@ -186,10 +193,10 @@ impl OopsHelper {
         if numbers.is_empty() {
             return;
         }
-        if self.current_token().is_none() {
-            let keys: Vec<(String, u64)> = numbers
+        if self.current_token_for(&self.repo).is_none() {
+            let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
-                .map(|number| (self.repo.clone(), *number))
+                .map(|number| (self.repo.clone(), number.clone()))
                 .collect();
             self.publish_token_missing(&keys);
             cx.notify();
@@ -255,12 +262,12 @@ impl OopsHelper {
         for number in &numbers {
             let title_text = self
                 .runs
-                .get(&(repo.clone(), *number))
+                .get(&(repo.clone(), number.clone()))
                 .map(|entry| entry.issue.title.clone())
                 .or_else(|| {
                     self.issues
                         .iter()
-                        .find(|issue| issue.number == *number)
+                        .find(|issue| &issue.number == number)
                         .map(|issue| issue.title.clone())
                 })
                 .unwrap_or_default();
@@ -368,7 +375,7 @@ impl OopsHelper {
             )
     }
 
-    fn apply_publish_progress(&mut self, key: &(String, u64), progress: EntryProgress) {
+    fn apply_publish_progress(&mut self, key: &(String, IssueNumber), progress: EntryProgress) {
         let mut closed = false;
         if let Some(entry) = self.runs.get_mut(key) {
             if let Some(base) = progress.base_branch {
@@ -407,10 +414,10 @@ impl OopsHelper {
         };
         let repo = confirm.repo.clone();
         let numbers = confirm.numbers.clone();
-        let Some(token) = self.current_token() else {
-            let keys: Vec<(String, u64)> = numbers
+        let Some(token) = self.current_token_for(&repo) else {
+            let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
-                .map(|number| (repo.clone(), *number))
+                .map(|number| (repo.clone(), number.clone()))
                 .collect();
             self.publish_token_missing(&keys);
             cx.notify();
@@ -421,20 +428,20 @@ impl OopsHelper {
             PublishAction::CloseOnly => {
                 let mut targets = Vec::new();
                 for number in &numbers {
-                    let key = (repo.clone(), *number);
+                    let key = (repo.clone(), number.clone());
                     let Some(entry) = self.runs.get(&key) else {
                         continue;
                     };
                     if entry.publishing || entry.closed_at.is_some() {
                         continue;
                     }
-                    targets.push(*number);
+                    targets.push(number.clone());
                 }
                 if targets.is_empty() {
                     return;
                 }
                 for number in &targets {
-                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), *number)) {
+                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
                         entry.publishing = true;
                         entry.publish_error = None;
                     }
@@ -448,14 +455,17 @@ impl OopsHelper {
                             targets
                                 .iter()
                                 .map(|number| {
-                                    (*number, github::close_issue(&repo_bg, *number, &token))
+                                    (
+                                        number.clone(),
+                                        forge::close_issue(&repo_bg, number, &token),
+                                    )
                                 })
                                 .collect::<Vec<_>>()
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         for (number, result) in results {
-                            let key = (repo.clone(), number);
+                            let key = (repo.clone(), number.clone());
                             if let Some(entry) = this.runs.get_mut(&key) {
                                 entry.publishing = false;
                             }
@@ -485,10 +495,10 @@ impl OopsHelper {
             }
             PublishAction::Publish { close } => {
                 // Owned snapshot of every publishable item in this batch.
-                let mut batch_items: Vec<(u64, String, Option<u64>)> = Vec::new();
+                let mut batch_items: Vec<(IssueNumber, String, Option<u64>)> = Vec::new();
                 let mut repo_dir: Option<PathBuf> = None;
                 for number in &numbers {
-                    let key = (repo.clone(), *number);
+                    let key = (repo.clone(), number.clone());
                     let Some(entry) = self.runs.get(&key) else {
                         continue;
                     };
@@ -496,7 +506,7 @@ impl OopsHelper {
                         continue;
                     }
                     repo_dir = Some(entry.repo_dir.clone());
-                    batch_items.push((*number, entry.final_answer.clone(), entry.comment_id));
+                    batch_items.push((number.clone(), entry.final_answer.clone(), entry.comment_id));
                 }
                 let Some(repo_dir) = repo_dir else {
                     return;
@@ -505,7 +515,7 @@ impl OopsHelper {
                     return;
                 }
                 for (number, _, _) in &batch_items {
-                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), *number)) {
+                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
                         entry.publishing = true;
                         entry.publish_error = None;
                     }
@@ -513,15 +523,17 @@ impl OopsHelper {
                 self.persist_runs(true);
                 cx.notify();
                 let repo_bg = repo.clone();
-                let batch_numbers: Vec<u64> =
-                    batch_items.iter().map(|(number, _, _)| *number).collect();
+                let batch_numbers: Vec<IssueNumber> = batch_items
+                    .iter()
+                    .map(|(number, _, _)| number.clone())
+                    .collect();
                 cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
                             let items: Vec<PublishItem<'_>> = batch_items
                                 .iter()
                                 .map(|(number, answer, existing)| PublishItem {
-                                    number: *number,
+                                    number: number.clone(),
                                     final_answer: answer,
                                     existing_comment_id: *existing,
                                 })
@@ -539,7 +551,7 @@ impl OopsHelper {
                         match result {
                             Ok(outcome) => {
                                 for item in &outcome.items {
-                                    let key = (repo.clone(), item.number);
+                                    let key = (repo.clone(), item.number.clone());
                                     this.apply_publish_progress(
                                         &key,
                                         EntryProgress {
@@ -556,7 +568,8 @@ impl OopsHelper {
                                     this.batch_selected.remove(&item.number);
                                 }
                                 for number in &batch_numbers {
-                                    if let Some(entry) = this.runs.get_mut(&(repo.clone(), *number))
+                                    if let Some(entry) =
+                                        this.runs.get_mut(&(repo.clone(), number.clone()))
                                     {
                                         entry.publishing = false;
                                     }
@@ -566,7 +579,7 @@ impl OopsHelper {
                                 let base = err.progress.base_branch.clone();
                                 let tag = err.progress.tag.clone();
                                 for item in &err.progress.items {
-                                    let key = (repo.clone(), item.number);
+                                    let key = (repo.clone(), item.number.clone());
                                     this.apply_publish_progress(
                                         &key,
                                         EntryProgress {
@@ -581,7 +594,7 @@ impl OopsHelper {
                                 // Mark every unfinished item (comment missing, or close
                                 // missing when requested) with the failure message.
                                 for number in &batch_numbers {
-                                    let key = (repo.clone(), *number);
+                                    let key = (repo.clone(), number.clone());
                                     let unfinished = this.runs.get(&key).is_some_and(|entry| {
                                         entry.comment_url.is_none()
                                             || (close && entry.closed_at.is_none())

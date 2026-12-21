@@ -1,5 +1,6 @@
 use super::git::{base64_encode, next_tag_from_remote_tags, parse_semver};
 use super::*;
+use crate::forge::IssueNumber;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -174,10 +175,43 @@ fn comment_includes_commit_hash_tag_and_summary() {
     assert!(comment.contains("`v0.2.35`"), "{comment}");
     assert!(comment.contains("`main`"), "{comment}");
     assert!(comment.contains("`oopshelper/issue-42`"), "{comment}");
+    assert!(comment.contains("https://github.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"), "{comment}");
     assert!(comment.contains("修复了问题"), "{comment}");
 
     let empty = build_comment("o/r", 42, "main", commit, "v0.1.0", "  ");
     assert!(empty.contains("未返回文本总结"), "{empty}");
+
+    let gitlab = build_comment(
+        "gitlab.com/group/repo",
+        IssueNumber::from(42),
+        "main",
+        commit,
+        "v0.2.35",
+        "ok",
+    );
+    assert!(
+        gitlab.contains("https://gitlab.com/group/repo/-/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"),
+        "{gitlab}"
+    );
+    assert!(
+        gitlab.contains("https://gitlab.com/group/repo/-/tree/v0.2.35"),
+        "{gitlab}"
+    );
+
+    let gitee = build_comment(
+        "gitee.com/o/r",
+        IssueNumber::from("I123ABC"),
+        "master",
+        commit,
+        "v0.2.35",
+        "ok",
+    );
+    assert!(
+        gitee.contains("https://gitee.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"),
+        "{gitee}"
+    );
+    assert!(gitee.contains("https://gitee.com/o/r/tree/v0.2.35"), "{gitee}");
+    assert!(gitee.contains("oopshelper/issue-I123ABC"), "{gitee}");
 }
 
 #[test]
@@ -194,7 +228,7 @@ fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
         repo: "o/r",
         repo_dir: &repo.work,
         items: vec![PublishItem {
-            number: 7,
+            number: IssueNumber::from(7),
             final_answer: "问题原因：x\n修改：a.txt",
             existing_comment_id: None,
         }],
@@ -250,7 +284,7 @@ fn publish_merges_pushes_tag_and_comments_then_retries_idempotently() {
         repo: "o/r",
         repo_dir: &repo.work,
         items: vec![PublishItem {
-            number: 7,
+            number: IssueNumber::from(7),
             final_answer: "问题原因：x\n修改：a.txt",
             existing_comment_id: Some(77),
         }],
@@ -291,12 +325,12 @@ fn batch_publish_creates_one_tag_and_comments_each_issue() {
         repo_dir: &repo.work,
         items: vec![
             PublishItem {
-                number: 7,
+                number: IssueNumber::from(7),
                 final_answer: "修复 7",
                 existing_comment_id: None,
             },
             PublishItem {
-                number: 8,
+                number: IssueNumber::from(8),
                 final_answer: "修复 8",
                 existing_comment_id: None,
             },
@@ -386,12 +420,12 @@ fn batch_publish_reports_partial_progress_when_second_comment_fails() {
         repo_dir: &repo.work,
         items: vec![
             PublishItem {
-                number: 7,
+                number: IssueNumber::from(7),
                 final_answer: "修复 7",
                 existing_comment_id: None,
             },
             PublishItem {
-                number: 8,
+                number: IssueNumber::from(8),
                 final_answer: "修复 8",
                 existing_comment_id: None,
             },
@@ -420,6 +454,96 @@ fn batch_publish_reports_partial_progress_when_second_comment_fails() {
 }
 
 #[test]
+fn publish_comments_and_closes_on_gitlab() {
+    let repo = setup_repo("gitlab");
+    let api = spawn_api(vec![
+        (201, r#"{"id":77}"#),
+        (200, r#"{"state":"closed"}"#),
+    ]);
+    let request = PublishBatchRequest {
+        repo: "gitlab.com/o/r",
+        repo_dir: &repo.work,
+        items: vec![PublishItem {
+            number: IssueNumber::from(7),
+            final_answer: "修复 7",
+            existing_comment_id: None,
+        }],
+        token: "tok",
+        close_issues: true,
+    };
+    let outcome = publish_batch_with_api(&api.base, false, &request).expect("gitlab publish");
+    assert_eq!(outcome.items.len(), 1);
+    assert!(outcome.items[0].closed);
+    assert_eq!(
+        outcome.items[0].comment.html_url,
+        "https://gitlab.com/o/r/-/issues/7#note_77"
+    );
+    let requests = api.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        requests[0].starts_with("POST /projects/o%2Fr/issues/7/notes "),
+        "{}",
+        requests[0]
+    );
+    assert!(requests[0].contains("修复 7"), "{}", requests[0]);
+    assert!(
+        requests[0].contains("https://gitlab.com/o/r/-/commit/"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1].starts_with("PUT /projects/o%2Fr/issues/7 "),
+        "{}",
+        requests[1]
+    );
+    assert!(requests[1].contains("\"state_event\""), "{}", requests[1]);
+}
+
+#[test]
+fn publish_comments_on_gitee_with_alphanumeric_issue_number() {
+    let repo = setup_repo("gitee");
+    git_ok(
+        &repo.work,
+        &["branch", "oopshelper/issue-I123ABC", &repo.fix_commit],
+    );
+    let api = spawn_api(vec![(201, r#"{"id":88}"#)]);
+    let request = PublishBatchRequest {
+        repo: "gitee.com/o/r",
+        repo_dir: &repo.work,
+        items: vec![PublishItem {
+            number: IssueNumber::from("I123ABC"),
+            final_answer: "修复 Gitee issue",
+            existing_comment_id: None,
+        }],
+        token: "tok",
+        close_issues: false,
+    };
+    let outcome = publish_batch_with_api(&api.base, false, &request).expect("gitee publish");
+    assert_eq!(outcome.items.len(), 1);
+    assert_eq!(
+        outcome.items[0].comment.html_url,
+        "https://gitee.com/o/r/issues/I123ABC#note-88"
+    );
+    let requests = api.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].starts_with("POST /repos/o/r/issues/I123ABC/comments?access_token=tok "),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains(&format!("https://gitee.com/o/r/commit/{}", repo.fix_commit)),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("oopshelper/issue-I123ABC"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
 fn publish_rejects_dirty_working_tree_without_touching_remote() {
     let repo = setup_repo("dirty");
     std::fs::write(repo.work.join("a.txt"), "uncommitted\n").unwrap();
@@ -428,7 +552,7 @@ fn publish_rejects_dirty_working_tree_without_touching_remote() {
         repo: "o/r",
         repo_dir: &repo.work,
         items: vec![PublishItem {
-            number: 7,
+            number: IssueNumber::from(7),
             final_answer: "",
             existing_comment_id: None,
         }],
@@ -458,7 +582,7 @@ fn publish_reports_partial_progress_when_comment_fails() {
         repo: "o/r",
         repo_dir: &repo.work,
         items: vec![PublishItem {
-            number: 7,
+            number: IssueNumber::from(7),
             final_answer: "summary",
             existing_comment_id: None,
         }],

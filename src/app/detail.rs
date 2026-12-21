@@ -8,13 +8,13 @@ use super::widgets::{
     short_hash, state_badge, tail_lines,
 };
 use super::{OopsHelper, PublishAction};
-use crate::github::Issue;
+use crate::forge::{Issue, Platform};
 use crate::omp::RunStatus;
 use crate::theme;
 
 impl OopsHelper {
     pub(super) fn render_run_card(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
-        let key = (self.repo.clone(), issue.number);
+        let key = (self.repo.clone(), issue.number.clone());
         let run = self.runs.get(&key);
         let mut card = div()
             .w_full()
@@ -102,7 +102,7 @@ impl OopsHelper {
             );
 
             if is_resumable(entry.status) {
-                let issue_number = issue.number;
+                let issue_number = issue.number.clone();
                 let (note, note_color) = if entry.status == RunStatus::Paused {
                     (
                         "omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。",
@@ -125,7 +125,7 @@ impl OopsHelper {
                         )
                         .child(
                             div()
-                                .id(("resume-run-button", issue_number))
+                                .id(format!("resume-run-button-{issue_number}"))
                                 .flex_none()
                                 .px(px(10.))
                                 .py(px(5.))
@@ -138,7 +138,7 @@ impl OopsHelper {
                                 .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                                 .child("继续修复")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resume_issue(issue_number, cx)
+                                    this.resume_issue(issue_number.clone(), cx)
                                 })),
                         ),
                 );
@@ -196,7 +196,7 @@ impl OopsHelper {
                 || entry.comment_url.is_some()
                 || entry.closed_at.is_some();
             if publishable {
-                let issue_number = issue.number;
+                let issue_number = issue.number.clone();
                 let confirm = self
                     .publish_confirm
                     .as_ref()
@@ -226,7 +226,10 @@ impl OopsHelper {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child("发布到 GitHub"),
+                                .child(format!(
+                                    "发布到 {}",
+                                    Platform::from_repo(&self.repo).label()
+                                )),
                         )
                         .when(published, |element| {
                             element.child(
@@ -301,8 +304,10 @@ impl OopsHelper {
                     );
 
                     if !entry.publishing {
+                        let publish_number = issue_number.clone();
+                        let publish_close_number = issue_number.clone();
                         let publish_button = div()
-                            .id(("publish-button", issue_number))
+                            .id(format!("publish-button-{issue_number}"))
                             .px(px(10.))
                             .py(px(5.))
                             .rounded(px(6.))
@@ -314,10 +319,10 @@ impl OopsHelper {
                             .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                             .child("发布")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.begin_publish(issue_number, false, cx)
+                                this.begin_publish(publish_number.clone(), false, cx)
                             }));
                         let publish_close_button = div()
-                            .id(("publish-close-button", issue_number))
+                            .id(format!("publish-close-button-{issue_number}"))
                             .px(px(10.))
                             .py(px(5.))
                             .rounded(px(6.))
@@ -331,7 +336,7 @@ impl OopsHelper {
                             .hover(|style| style.bg(rgb(theme::HOVER)))
                             .child("发布并关闭 Issue")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.begin_publish(issue_number, true, cx)
+                                this.begin_publish(publish_close_number.clone(), true, cx)
                             }));
                         card = card.child(
                             div()
@@ -436,7 +441,7 @@ impl OopsHelper {
                         let url = url.clone();
                         card = card.child(
                             div()
-                                .id(("view-comment-button", issue_number))
+                                .id(format!("view-comment-button-{issue_number}"))
                                 .flex_none()
                                 .px(px(10.))
                                 .py(px(5.))
@@ -465,9 +470,10 @@ impl OopsHelper {
                                 .child(format!("Issue 已关闭 · {closed_at}")),
                         );
                     } else if !entry.publishing {
+                        let close_number = issue_number.clone();
                         card = card.child(
                             div()
-                                .id(("close-issue-button", issue_number))
+                                .id(format!("close-issue-button-{issue_number}"))
                                 .flex_none()
                                 .px(px(10.))
                                 .py(px(5.))
@@ -481,7 +487,7 @@ impl OopsHelper {
                                 .hover(|style| style.bg(rgb(theme::HOVER)))
                                 .child("关闭 Issue")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.begin_close_issue(issue_number, cx)
+                                    this.begin_close_issue(close_number.clone(), cx)
                                 })),
                         );
                     }

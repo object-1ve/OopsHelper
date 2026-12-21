@@ -8,7 +8,7 @@ use gpui::{
 use super::OopsHelper;
 use super::runs::is_resumable;
 use super::widgets::{format_duration_compact, state_dot};
-use crate::github::Issue;
+use crate::forge::{Issue, Platform};
 use crate::omp::RunStatus;
 use crate::theme;
 
@@ -137,6 +137,7 @@ fn toggle_maximize(window: &mut Window) {
 
 impl OopsHelper {
     pub(super) fn render_titlebar(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
+        let platform_label = Platform::from_repo(&self.repo).label();
         div()
             .flex_none()
             .h(px(40.))
@@ -186,7 +187,7 @@ impl OopsHelper {
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child("GitHub Issues"),
+                            .child(format!("{platform_label} Issues")),
                     ),
             )
             .child(
@@ -255,8 +256,8 @@ impl OopsHelper {
             .border_color(rgb(theme::BORDER));
 
         if let Some(issue) = selected {
-            let issue_number = issue.number;
-            let run_entry = self.runs.get(&(self.repo.clone(), issue_number));
+            let issue_number = issue.number.clone();
+            let run_entry = self.runs.get(&(self.repo.clone(), issue_number.clone()));
             let run_status = run_entry.map(|entry| entry.status);
             let dispatch_label = match run_status {
                 Some(RunStatus::Queued) => "排队中…".to_string(),
@@ -276,6 +277,8 @@ impl OopsHelper {
                 matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
             let stop_visible =
                 matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
+            let dispatch_number = issue_number.clone();
+            let stop_number = issue_number;
 
             let mut dispatch_button = div()
                 .id("dispatch-button")
@@ -298,7 +301,9 @@ impl OopsHelper {
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                     .on_click(
-                        cx.listener(move |this, _, _, cx| this.dispatch_issue(issue_number, cx)),
+                        cx.listener(move |this, _, _, cx| {
+                            this.dispatch_issue(dispatch_number.clone(), cx)
+                        }),
                     );
             }
             let dispatch_button = dispatch_button.child(dispatch_label);
@@ -317,7 +322,9 @@ impl OopsHelper {
                 .cursor_pointer()
                 .hover(|style| style.bg(rgb(theme::HOVER)))
                 .child("停止")
-                .on_click(cx.listener(move |this, _, _, cx| this.stop_run(issue_number, cx)));
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.stop_run(stop_number.clone(), cx)
+                }));
 
             bar.child(
                 div()
@@ -382,7 +389,10 @@ impl OopsHelper {
                                     .text_color(rgb(theme::ACCENT))
                                     .border_color(rgb(theme::ACCENT_FILL))
                             })
-                            .child("在 GitHub 打开 ↗")
+                            .child(format!(
+                                "在 {} 打开 ↗",
+                                Platform::from_repo(&self.repo).label()
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(url) =
                                     this.selected_issue().map(|issue| issue.html_url.clone())
@@ -411,7 +421,10 @@ impl OopsHelper {
                         div()
                             .text_size(px(13.))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child("GitHub Issues"),
+                            .child(format!(
+                                "{} Issues",
+                                Platform::from_repo(&self.repo).label()
+                            )),
                     )
                     .child(
                         div()
@@ -426,7 +439,7 @@ impl OopsHelper {
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("GitHub REST API v3"),
+                    .child(Platform::from_repo(&self.repo).api_label()),
             )
         }
     }
