@@ -315,8 +315,8 @@ pub fn build_comment(
         .unwrap_or_else(|| format!("https://github.com/{repo}/tree/{tag}"));
     format!(
         "已通过 OopsHelper + omp 完成修复并合并到 `{base_branch}`。\n\n\
-- 提交：`{short}`（{commit_url}）\n\
-- 标签：`{tag}`（{tag_url}）\n\
+- 提交：`{short}`（<{commit_url}>）\n\
+- 标签：`{tag}`（<{tag_url}>）\n\
 - 分支：`oopshelper/issue-{number}`\n\n\
 ### 修复总结\n\n{summary}\n"
     )

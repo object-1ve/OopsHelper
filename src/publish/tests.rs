@@ -175,7 +175,16 @@ fn comment_includes_commit_hash_tag_and_summary() {
     assert!(comment.contains("`v0.2.35`"), "{comment}");
     assert!(comment.contains("`main`"), "{comment}");
     assert!(comment.contains("`oopshelper/issue-42`"), "{comment}");
-    assert!(comment.contains("https://github.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"), "{comment}");
+    assert!(
+        comment.contains(
+            "（<https://github.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558>）"
+        ),
+        "{comment}"
+    );
+    assert!(
+        comment.contains("（<https://github.com/o/r/tree/v0.2.35>）"),
+        "{comment}"
+    );
     assert!(comment.contains("修复了问题"), "{comment}");
 
     let empty = build_comment("o/r", 42, "main", commit, "v0.1.0", "  ");
@@ -190,11 +199,13 @@ fn comment_includes_commit_hash_tag_and_summary() {
         "ok",
     );
     assert!(
-        gitlab.contains("https://gitlab.com/group/repo/-/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"),
+        gitlab.contains(
+            "（<https://gitlab.com/group/repo/-/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558>）"
+        ),
         "{gitlab}"
     );
     assert!(
-        gitlab.contains("https://gitlab.com/group/repo/-/tree/v0.2.35"),
+        gitlab.contains("（<https://gitlab.com/group/repo/-/tree/v0.2.35>）"),
         "{gitlab}"
     );
 
@@ -207,10 +218,15 @@ fn comment_includes_commit_hash_tag_and_summary() {
         "ok",
     );
     assert!(
-        gitee.contains("https://gitee.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558"),
+        gitee.contains(
+            "（<https://gitee.com/o/r/commit/cda6d61f13a9ea4416c97ec705d048403f2b7558>）"
+        ),
         "{gitee}"
     );
-    assert!(gitee.contains("https://gitee.com/o/r/tree/v0.2.35"), "{gitee}");
+    assert!(
+        gitee.contains("（<https://gitee.com/o/r/tree/v0.2.35>）"),
+        "{gitee}"
+    );
     assert!(gitee.contains("oopshelper/issue-I123ABC"), "{gitee}");
 }
 
