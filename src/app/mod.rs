@@ -9,7 +9,8 @@
 //! - `titlebar.rs`: custom titlebar, window buttons, top action bar
 //! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
-//! - `settings.rs`: settings modal (GitHub token + configured repos)
+//! - `settings.rs`: settings modal (left sidebar: GitHub token, repos, update, about)
+//! - `update.rs`: in-app software update (check, download, cancel, apply on restart)
 //! - `changelog.rs`: changelog overlay (bundled CHANGELOG.md, opened from settings)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
 //! - `tests.rs`: unit tests
@@ -25,10 +26,13 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 mod titlebar;
+mod update;
 mod widgets;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, point, prelude::*, px};
@@ -37,8 +41,11 @@ use serde::{Deserialize, Serialize};
 use crate::github::{self, FetchResult, Issue};
 use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
+use crate::updater;
 
 use self::persistence::{load_config, load_persisted_runs, validate_local_repo};
+use self::settings::SettingsTab;
+use self::update::UpdateStage;
 use self::widgets::{issue_matches, now_hms};
 
 const PAGE_SIZE: u32 = 50;
@@ -301,9 +308,14 @@ pub struct OopsHelper {
     env_token: Option<String>,
     saved_token: Option<String>,
     settings_open: bool,
+    settings_tab: SettingsTab,
     settings_error: Option<String>,
     changelog_open: bool,
     changelog_collapsed: HashSet<String>,
+    update_stage: UpdateStage,
+    update_cancel: Option<Arc<AtomicBool>>,
+    update_generation: u64,
+    update_apply_error: Option<String>,
 
     omp_program: String,
     auto_dispatch: bool,
@@ -407,9 +419,14 @@ impl OopsHelper {
             env_token,
             saved_token,
             settings_open: false,
+            settings_tab: SettingsTab::default(),
             settings_error: None,
             changelog_open: false,
             changelog_collapsed: HashSet::new(),
+            update_stage: UpdateStage::default(),
+            update_cancel: None,
+            update_generation: 0,
+            update_apply_error: updater::take_apply_error(),
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
             auto_resume,
@@ -449,6 +466,7 @@ impl OopsHelper {
         if this.auto_resume {
             this.queue_paused_runs(cx);
         }
+        this.start_update_check(false, cx);
         this
     }
 

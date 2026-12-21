@@ -198,12 +198,28 @@ impl OopsHelper {
                     .gap(px(2.))
                     .pr(px(12.))
                     .child(
-                        div().mr(px(6.)).child(window_button(
-                            "titlebar-settings",
-                            WindowGlyph::Settings,
-                            false,
-                            cx.listener(|this, _, _, cx| this.open_settings(cx)),
-                        )),
+                        div()
+                            .relative()
+                            .mr(px(6.))
+                            .child(window_button(
+                                "titlebar-settings",
+                                WindowGlyph::Settings,
+                                false,
+                                cx.listener(|this, _, _, cx| this.open_settings(cx)),
+                            ))
+                            .when(self.update_available(), |element| {
+                                element.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(4.))
+                                        .right(px(4.))
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(theme::ACCENT_FILL))
+                                        .border_1()
+                                        .border_color(rgb(theme::FRAME)),
+                                )
+                            }),
                     )
                     .child(window_button(
                         "titlebar-min",

@@ -7,11 +7,23 @@ mod input;
 mod omp;
 mod publish;
 mod theme;
+mod updater;
 
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 
 fn main() {
+    // Swap-helper mode launched by a downloaded update: wait for the old
+    // process, replace its executable and restart it, then exit.
+    if let Some(args) = updater::parse_apply_args(std::env::args()) {
+        if let Err(err) = updater::apply_update(&args) {
+            updater::record_apply_error(&err);
+        }
+        return;
+    }
+    // Remove staged files from a completed update.
+    updater::cleanup_update_dir();
+
     application().run(|cx: &mut App| {
         cx.bind_keys(input::key_bindings());
 

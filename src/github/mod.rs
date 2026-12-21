@@ -66,7 +66,7 @@ pub(crate) fn api_base() -> String {
         .unwrap_or_else(|| "https://api.github.com".to_string())
 }
 
-pub(super) fn build_agent(use_proxy: bool) -> ureq::Agent {
+pub(crate) fn build_agent(use_proxy: bool) -> ureq::Agent {
     let mut config = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_body(Some(Duration::from_secs(30)))

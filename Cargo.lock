@@ -3368,9 +3368,11 @@ dependencies = [
  "chrono",
  "gpui",
  "gpui_platform",
+ "hex",
  "raw-window-handle",
  "serde",
  "serde_json",
+ "sha2",
  "unicode-segmentation",
  "ureq",
 ]
