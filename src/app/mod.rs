@@ -10,9 +10,11 @@
 //! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
 //! - `settings.rs`: settings modal (GitHub token + configured repos)
+//! - `changelog.rs`: changelog overlay (bundled CHANGELOG.md, opened from settings)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
 //! - `tests.rs`: unit tests
 
+mod changelog;
 mod detail;
 mod persistence;
 mod publish;
@@ -300,6 +302,8 @@ pub struct OopsHelper {
     saved_token: Option<String>,
     settings_open: bool,
     settings_error: Option<String>,
+    changelog_open: bool,
+    changelog_collapsed: HashSet<String>,
 
     omp_program: String,
     auto_dispatch: bool,
@@ -333,6 +337,7 @@ pub struct OopsHelper {
 
     list_scroll: ScrollHandle,
     detail_scroll: ScrollHandle,
+    changelog_scroll: ScrollHandle,
 }
 
 impl OopsHelper {
@@ -403,6 +408,8 @@ impl OopsHelper {
             saved_token,
             settings_open: false,
             settings_error: None,
+            changelog_open: false,
+            changelog_collapsed: HashSet::new(),
             omp_program: omp::resolve_omp_program(),
             auto_dispatch,
             auto_resume,
@@ -431,6 +438,7 @@ impl OopsHelper {
             last_loaded: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
+            changelog_scroll: ScrollHandle::new(),
         };
         cx.on_app_quit(|this, cx| {
             this.begin_shutdown(cx);

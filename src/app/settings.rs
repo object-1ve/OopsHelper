@@ -4,6 +4,7 @@ use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba
 
 use super::persistence::config_path;
 use super::{DEFAULT_REPO, OopsHelper};
+use crate::changelog;
 use crate::github;
 use crate::theme;
 
@@ -298,6 +299,62 @@ impl OopsHelper {
                                 .child(self.settings_error.clone().unwrap_or_default()),
                         )
                     })
+                    .child(
+                        div()
+                            .h(px(1.))
+                            .w_full()
+                            .bg(rgb(theme::BORDER_SOFT))
+                            .my(px(2.)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_MUTED))
+                                            .child("更新日志"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .child(format!(
+                                                "当前版本 v{} · 查看各版本的新增功能与修复",
+                                                changelog::current_version()
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-changelog-button")
+                                    .flex_none()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgb(theme::BORDER))
+                                    .bg(rgb(theme::CARD))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::ACCENT))
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                                    .child("查看更新日志")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_changelog(cx)
+                                    })),
+                            ),
+                    )
                     .child(
                         div()
                             .flex()
