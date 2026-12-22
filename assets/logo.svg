@@ -1,12 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="oopshelper-logo-title oopshelper-logo-desc" style="color: var(--fg, #0f172a)">
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="oopshelper-logo-title oopshelper-logo-desc">
   <title id="oopshelper-logo-title">OopsHelper</title>
   <desc id="oopshelper-logo-desc">An open ring with a check mark and a sparkle, representing issue resolution with an assistant.</desc>
   <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-    <!-- Open O: the issue loop -->
+    <!-- Open O: the issue loop (tinted via currentColor) -->
     <path d="M 197 125.8 A 78 78 0 1 1 154.2 67.9" stroke="currentColor" stroke-width="24"/>
     <!-- Resolved check -->
-    <path d="M 89 137 L 113 161 L 157 113" stroke="var(--accent, #4f46e5)" stroke-width="22"/>
+    <path d="M 89 137 L 113 161 L 157 113" stroke="#4f46e5" stroke-width="22"/>
   </g>
   <!-- Helper spark -->
-  <path d="M 203 34 C 205.5 46.5 210.5 51.5 223 54 C 210.5 56.5 205.5 61.5 203 74 C 200.5 61.5 195.5 56.5 183 54 C 195.5 51.5 200.5 46.5 203 34 Z" fill="var(--accent, #4f46e5)"/>
+  <path d="M 203 34 C 205.5 46.5 210.5 51.5 223 54 C 210.5 56.5 205.5 61.5 203 74 C 200.5 61.5 195.5 56.5 183 54 C 195.5 51.5 200.5 46.5 203 34 Z" fill="#4f46e5"/>
 </svg>

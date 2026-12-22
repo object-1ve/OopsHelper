@@ -9,6 +9,9 @@ mod publish;
 mod theme;
 mod updater;
 
+/// OopsHelper logo, embedded so the single executable ships with its icon.
+pub(crate) const LOGO_SVG: &[u8] = include_bytes!("../assets/logo.svg");
+
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
 use gpui_platform::application;
 

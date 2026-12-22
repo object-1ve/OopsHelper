@@ -4,7 +4,7 @@
 //! (scheduled issue poll interval), 发版 (automatic release), 更新 (software
 //! update), 关于 (version + changelog).
 
-use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba, svg};
 
 use super::persistence::{config_path, set_repo_dir};
 use super::poll::{
@@ -1131,26 +1131,40 @@ impl OopsHelper {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(12.))
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(rgb(theme::FRAME))
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::TEXT_BRIGHT))
-                            .child("OopsHelper"),
+                        svg()
+                            .flex_none()
+                            .data(crate::LOGO_SVG)
+                            .size(px(32.))
+                            .text_color(rgb(theme::TEXT_BRIGHT)),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!(
-                                "当前版本 v{} · 原生 GPUI GitHub / GitLab / Gitee Issues 客户端",
-                                changelog::current_version()
-                            )),
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_BRIGHT))
+                                    .child("OopsHelper"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(format!(
+                                        "当前版本 v{} · 原生 GPUI GitHub / GitLab / Gitee Issues 客户端",
+                                        changelog::current_version()
+                                    )),
+                            ),
                     ),
             )
             .child(

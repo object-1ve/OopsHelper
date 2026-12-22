@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="96" alt="OopsHelper logo"></p>
+
 # OopsHelper
 
 原生 GPUI 桌面客户端：浏览 GitHub / GitLab / Gitee 的 Issue，交给本地 [omp](https://github.com/earendil-works/pi) 自动修复，并在确认后一键发布。

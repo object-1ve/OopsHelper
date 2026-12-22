@@ -2,7 +2,7 @@
 
 use gpui::{
     App, ClickEvent, Context, Div, FontWeight, MouseButton, Stateful, Window, WindowControlArea,
-    div, prelude::*, px, rgb,
+    div, prelude::*, px, rgb, svg,
 };
 
 use super::OopsHelper;
@@ -163,15 +163,11 @@ impl OopsHelper {
                     .flex_1()
                     .min_w(px(0.))
                     .child(
-                        div()
+                        svg()
                             .flex_none()
-                            .size(px(18.))
-                            .rounded(px(5.))
-                            .bg(rgb(theme::ACCENT_FILL))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(7.)).rounded(px(2.)).bg(rgb(theme::ON_ACCENT))),
+                            .data(crate::LOGO_SVG)
+                            .size(px(20.))
+                            .text_color(rgb(theme::TEXT_BRIGHT)),
                     )
                     .child(
                         div()
