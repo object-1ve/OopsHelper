@@ -103,6 +103,10 @@ impl OopsHelper {
         if let Some(entry) = run {
             let mut md_id = 0u64;
             let mut parts = vec![format!("分支 oopshelper/issue-{}", issue.number)];
+            if let Some(session_id) = entry.session_id.as_deref().filter(|id| !id.trim().is_empty())
+            {
+                parts.push(format!("会话 {session_id}"));
+            }
             if entry.status == RunStatus::Queued {
                 parts.push("排队等待本地 omp".to_string());
             } else {
