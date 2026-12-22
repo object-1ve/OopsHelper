@@ -152,16 +152,21 @@ impl OopsHelper {
             if self.auto_release {
                 parts.push("自动发版 ON".to_string());
             }
-            if let Some(countdown) = self.poll_countdown() {
-                let scope = if self.repos.len() > 1 {
-                    format!("{} 个仓库 · ", self.repos.len())
-                } else {
-                    String::new()
-                };
-                parts.push(format!(
-                    "定时拉取 ON（{scope}间隔 {} 秒 · {countdown}）",
-                    self.poll_interval_secs
-                ));
+            if self.auto_poll {
+                let enabled = self.polling_repo_count();
+                if enabled == 0 {
+                    parts.push("定时拉取 ON（未启用仓库）".to_string());
+                } else if let Some(countdown) = self.poll_countdown() {
+                    let scope = if enabled > 1 {
+                        format!("{enabled} 个仓库 · ")
+                    } else {
+                        String::new()
+                    };
+                    parts.push(format!(
+                        "定时拉取 ON（{scope}间隔 {} 秒 · {countdown}）",
+                        self.poll_interval_secs
+                    ));
+                }
             }
             if let Some(time) = &self.last_loaded {
                 parts.push(format!("更新于 {time}"));

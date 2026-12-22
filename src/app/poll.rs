@@ -230,14 +230,49 @@ impl OopsHelper {
         .detach();
     }
 
-    /// Countdown to the next scheduled poll across all monitored repos, or
-    /// `None` when auto-poll is off.
+    /// Whether scheduled polling is enabled for `repo` (defaults to true).
+    pub(super) fn repo_polling_enabled(&self, repo: &str) -> bool {
+        self.repo_polling.get(repo).copied().unwrap_or(true)
+    }
+
+    /// Number of configured repos currently included in scheduled polling.
+    pub(super) fn polling_repo_count(&self) -> usize {
+        self.repos
+            .iter()
+            .filter(|repo| self.repo_polling_enabled(repo))
+            .count()
+    }
+
+    /// Toggle scheduled polling for a single repo and persist the change.
+    pub(super) fn toggle_repo_polling(&mut self, repo: &str, cx: &mut Context<Self>) {
+        if !self.repos.iter().any(|existing| existing == repo) {
+            return;
+        }
+        let enabled = !self.repo_polling_enabled(repo);
+        self.repo_polling.insert(repo.to_string(), enabled);
+        if let Some(poll) = self.repo_polls.get_mut(repo) {
+            poll.failures = 0;
+            poll.error = None;
+            poll.last_attempt = None;
+            if !enabled {
+                poll.generation = poll.generation.wrapping_add(1);
+            }
+        }
+        self.save_config(cx);
+        cx.notify();
+    }
+
+    /// Countdown to the next scheduled poll across monitored repos, or
+    /// `None` when auto-poll is off or no repo is enabled for polling.
     pub(super) fn poll_countdown(&self) -> Option<String> {
         if !self.auto_poll {
             return None;
         }
         let mut remaining: Option<u64> = None;
         for repo in &self.repos {
+            if !self.repo_polling_enabled(repo) {
+                continue;
+            }
             let poll = self.repo_polls.get(repo);
             let failures = poll.map_or(0, |poll| poll.failures);
             let interval = poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
@@ -247,16 +282,21 @@ impl OopsHelper {
                 .unwrap_or(0);
             remaining = Some(remaining.map_or(secs, |current| current.min(secs)));
         }
-        Some(format_poll_countdown(
-            remaining.unwrap_or(0),
-            self.poll_in_flight_repo.is_some(),
-        ))
+        let in_flight = self
+            .poll_in_flight_repo
+            .as_deref()
+            .is_some_and(|repo| self.repo_polling_enabled(repo));
+        remaining.map(|remaining| format_poll_countdown(remaining, in_flight))
     }
 
     /// Latest polling error to surface in the status bar (configured repos in
     /// key order).
     pub(super) fn poll_error_summary(&self) -> Option<&str> {
-        let mut repos: Vec<&String> = self.repos.iter().collect();
+        let mut repos: Vec<&String> = self
+            .repos
+            .iter()
+            .filter(|repo| self.repo_polling_enabled(repo))
+            .collect();
         repos.sort();
         repos
             .into_iter()
@@ -278,6 +318,9 @@ impl OopsHelper {
             let Some(repo) = forge::normalize_repo(repo) else {
                 continue;
             };
+            if !self.repo_polling_enabled(&repo) {
+                continue;
+            }
             let poll = self.repo_polls.get(&repo);
             let failures = poll.map_or(0, |poll| poll.failures);
             let last = poll.and_then(|poll| poll.last_attempt);
@@ -339,6 +382,7 @@ impl OopsHelper {
             .map_or(0, |poll| poll.generation);
         if request.generation != current_generation
             || !self.repos.contains(&request.repo)
+            || !self.repo_polling_enabled(&request.repo)
             || request.state != self.state_filter.query()
         {
             return;
@@ -411,6 +455,9 @@ impl OopsHelper {
         if active && self.auto_poll && !self.shutting_down {
             let interval = self.poll_interval_secs;
             for repo in self.repos.clone() {
+                if !self.repo_polling_enabled(&repo) {
+                    continue;
+                }
                 let Some(poll) = self.repo_polls.get_mut(&repo) else {
                     continue;
                 };

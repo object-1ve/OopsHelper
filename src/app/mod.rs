@@ -105,6 +105,24 @@ fn normalize_repo_dirs(
     dirs
 }
 
+/// Normalize per-repo polling switches: every configured repo gets a value
+/// (default enabled) and removed repos are dropped.
+fn normalize_repo_polling(
+    saved: Option<HashMap<String, bool>>,
+    repos: &[String],
+) -> HashMap<String, bool> {
+    let saved = saved.unwrap_or_default();
+    repos
+        .iter()
+        .map(|repo| {
+            (
+                repo.clone(),
+                saved.get(repo).copied().unwrap_or(true),
+            )
+        })
+        .collect()
+}
+
 /// Normalize, dedupe and order configured repos; the active repo is always present.
 fn normalize_repo_list(repos: Vec<String>, current: &str) -> Vec<String> {
     let mut normalized: Vec<String> = Vec::new();
@@ -167,6 +185,10 @@ struct SavedConfig {
     /// Per-repo local clone directories, keyed by normalized `owner/repo`.
     #[serde(default)]
     repo_dirs: Option<HashMap<String, String>>,
+    /// Per-repo scheduled issue polling switches, keyed by normalized repo
+    /// (missing entries default to enabled).
+    #[serde(default)]
+    repo_polling: Option<HashMap<String, bool>>,
     auto_dispatch: Option<bool>,
     auto_resume: Option<bool>,
     #[serde(default)]
@@ -436,6 +458,8 @@ pub struct OopsHelper {
     state_filter: StateFilter,
     repos: Vec<String>,
     repo_dirs: HashMap<String, String>,
+    /// Scheduled issue polling switch per configured repo (default true).
+    repo_polling: HashMap<String, bool>,
     selected: Option<(String, IssueNumber)>,
 
     error: Option<String>,
@@ -460,6 +484,7 @@ impl OopsHelper {
         let repos = normalize_repo_list(saved_repos, &repo);
         let repo_dirs =
             normalize_repo_dirs(saved.repo_dirs.clone(), saved.local_repo_dir.as_deref(), &repo);
+        let repo_polling = normalize_repo_polling(saved.repo_polling.clone(), &repos);
         let state_filter = match saved.state.as_deref() {
             Some("closed") => StateFilter::Closed,
             Some("all") => StateFilter::All,
@@ -632,6 +657,7 @@ impl OopsHelper {
             state_filter,
             repos,
             repo_dirs,
+            repo_polling,
             selected: None,
             error: None,
             last_loaded: None,
@@ -819,7 +845,8 @@ impl OopsHelper {
                 return;
             };
             if !self.repos.contains(&repo) {
-                self.repos.push(repo);
+                self.repos.push(repo.clone());
+                self.repo_polling.entry(repo).or_insert(true);
             }
             self.repo_input
                 .update(cx, |input, cx| input.set_content("", cx));

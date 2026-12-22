@@ -196,6 +196,7 @@ impl OopsHelper {
             state: Some(self.state_filter.query().to_string()),
             local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
             repo_dirs: Some(self.repo_dirs.clone()),
+            repo_polling: Some(self.repo_polling.clone()),
             auto_dispatch: Some(self.auto_dispatch),
             auto_resume: Some(self.auto_resume),
             auto_poll: Some(self.auto_poll),

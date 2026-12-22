@@ -460,7 +460,11 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(old.repos, None);
     assert_eq!(old.auto_poll, None);
     assert_eq!(old.poll_interval_secs, None);
+    assert_eq!(old.repo_polling, None);
 
+    let mut repo_polling = std::collections::HashMap::new();
+    repo_polling.insert("object-1ve/OopsLauncher".to_string(), false);
+    repo_polling.insert("object-1ve/OopsEditor".to_string(), true);
     let mut dirs = std::collections::HashMap::new();
     dirs.insert(
         "object-1ve/OopsLauncher".to_string(),
@@ -485,6 +489,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
             "object-1ve/OopsLauncher".into(),
         ]),
         repo_dirs: Some(dirs),
+        repo_polling: Some(repo_polling),
         ..Default::default()
     };
     let text = serde_json::to_string(&config).unwrap();
@@ -519,6 +524,38 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
             .map(String::as_str),
         Some("D:\\repos\\OopsLauncher")
     );
+    assert_eq!(
+        back.repo_polling
+            .as_ref()
+            .and_then(|map| map.get("object-1ve/OopsLauncher")),
+        Some(&false)
+    );
+    assert_eq!(
+        back.repo_polling
+            .as_ref()
+            .and_then(|map| map.get("object-1ve/OopsEditor")),
+        Some(&true)
+    );
+}
+
+#[test]
+fn repo_polling_normalizes_defaults_and_drops_removed_repos() {
+    let mut saved = std::collections::HashMap::new();
+    saved.insert("object-1ve/OopsLauncher".to_string(), false);
+    saved.insert("removed/repo".to_string(), false);
+    let repos = vec![
+        "object-1ve/OopsLauncher".to_string(),
+        "object-1ve/OopsEditor".to_string(),
+    ];
+    let polling = normalize_repo_polling(Some(saved), &repos);
+    assert_eq!(polling.len(), 2);
+    assert_eq!(polling.get("object-1ve/OopsLauncher"), Some(&false));
+    assert_eq!(polling.get("object-1ve/OopsEditor"), Some(&true));
+    assert!(!polling.contains_key("removed/repo"));
+
+    let defaults = normalize_repo_polling(None, &repos);
+    assert_eq!(defaults.len(), 2);
+    assert!(defaults.values().all(|enabled| *enabled));
 }
 
 #[test]

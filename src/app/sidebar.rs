@@ -229,6 +229,9 @@ impl OopsHelper {
                     .text_color(rgb(theme::TEXT))
                     .child(match self.poll_countdown() {
                         Some(countdown) => format!("定时自动拉取 issue（{countdown}）"),
+                        None if self.auto_poll && self.polling_repo_count() == 0 => {
+                            "定时自动拉取 issue（未启用仓库）".to_string()
+                        }
                         None => format!(
                             "定时自动拉取 issue（{} 秒）",
                             self.poll_interval_secs

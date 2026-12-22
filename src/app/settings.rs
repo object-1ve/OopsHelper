@@ -85,6 +85,31 @@ impl SettingsTab {
     }
 }
 
+fn checkbox(checked: bool) -> Div {
+    div()
+        .flex_none()
+        .size(px(14.))
+        .rounded(px(3.))
+        .border_1()
+        .border_color(if checked {
+            rgb(theme::ACCENT_FILL)
+        } else {
+            rgb(theme::BORDER)
+        })
+        .bg(if checked {
+            rgb(theme::ACCENT_FILL)
+        } else {
+            rgb(theme::POPUP)
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::ON_ACCENT))
+        .child(if checked { "✓" } else { "" })
+}
+
 /// Validate the Settings → OMP path input. Empty means auto-detect; bare
 /// command names are accepted, explicit paths must exist as files.
 pub(super) fn parse_omp_program_input(text: &str) -> Result<String, String> {
@@ -322,6 +347,7 @@ impl OopsHelper {
         let added = !self.repos.contains(&repo);
         if added {
             self.repos.push(repo.clone());
+            self.repo_polling.insert(repo.clone(), true);
         }
         self.ensure_settings_dir_inputs(cx);
         self.settings_repo_input
@@ -337,6 +363,7 @@ impl OopsHelper {
     pub(super) fn remove_repo(&mut self, repo: &str, cx: &mut Context<Self>) {
         self.repos.retain(|existing| existing != repo);
         self.repo_dirs.remove(repo);
+        self.repo_polling.remove(repo);
         self.repo_polls.remove(repo);
         self.poll_etags.retain(|(repo_key, _), _| repo_key != repo);
         self.settings_dir_inputs.remove(repo);
@@ -706,7 +733,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径。未配置路径时，在派发修复、继续修复或发布时会弹窗让你输入或选择目录。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径与「定时拉取该仓库 issue」开关。未配置路径时，在派发修复、继续修复或发布时会弹窗让你输入或选择目录。开启「定时自动拉取」后只监听开关为开启的仓库。"),
             )
             .child(
                 div()
@@ -718,6 +745,8 @@ impl OopsHelper {
                     .overflow_y_scroll()
                     .children(self.repos.iter().enumerate().map(|(index, repo)| {
                         let remove_target = repo.clone();
+                        let poll_enabled = self.repo_polling_enabled(repo);
+                        let poll_target = repo.clone();
                         let dir_input = self
                             .settings_dir_inputs
                             .get(repo)
@@ -767,6 +796,38 @@ impl OopsHelper {
                                             })),
                                     ),
                             );
+                        row = row.child(
+                            div()
+                                .id(("settings-repo-polling", index))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .px(px(2.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(rgb(theme::HOVER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_repo_polling(&poll_target, cx)
+                                }))
+                                .child(checkbox(poll_enabled))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(theme::TEXT))
+                                        .child("定时拉取该仓库 issue"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(if poll_enabled {
+                                            theme::OPEN
+                                        } else {
+                                            theme::TEXT_DIM
+                                        }))
+                                        .child(if poll_enabled { "已开启" } else { "已关闭" }),
+                                ),
+                        );
                         if let Some(input) = dir_input {
                             row = row.child(input);
                         }
@@ -869,7 +930,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取所有已配置仓库的 issue（统一按左侧状态筛选）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会按仓库独立指数退避。"),
+                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取已开启「定时拉取该仓库 issue」的仓库（可在设置 → 仓库中逐仓库开关，统一按左侧状态筛选）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会按仓库独立指数退避。"),
             )
             .child(
                 div()
@@ -903,31 +964,6 @@ impl OopsHelper {
     }
 
     fn render_settings_release(&self, cx: &mut Context<Self>) -> Div {
-        fn checkbox(checked: bool) -> Div {
-            div()
-                .flex_none()
-                .size(px(14.))
-                .rounded(px(3.))
-                .border_1()
-                .border_color(if checked {
-                    rgb(theme::ACCENT_FILL)
-                } else {
-                    rgb(theme::BORDER)
-                })
-                .bg(if checked {
-                    rgb(theme::ACCENT_FILL)
-                } else {
-                    rgb(theme::POPUP)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme::ON_ACCENT))
-                .child(if checked { "✓" } else { "" })
-        }
-
         let now = now_unix_secs();
         let mut status_lines = Vec::new();
         for repo in &self.repos {
