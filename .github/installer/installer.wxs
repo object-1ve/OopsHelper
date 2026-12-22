@@ -4,7 +4,8 @@
 
   Built by .github/workflows/release.yml:
     candle.exe -arch x64 -dVersion=<x.y.z> -dSourceExe=<OopsHelper.exe>
-               -dSourceLicense=<LICENSE> -out dist\installer.wixobj
+               -dSourceLicense=<LICENSE> -dSourceIcon=<logo.ico>
+               -out dist\installer.wixobj
                .github\installer\installer.wxs
     light.exe -ext WixUIExtension -out dist\OopsHelper-<version>-windows-x64.msi
               dist\installer.wixobj
@@ -30,6 +31,9 @@
     <MediaTemplate EmbedCab="yes" />
 
     <UIRef Id="WixUI_Minimal" />
+
+    <Icon Id="OopsHelper.ico" SourceFile="$(var.SourceIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="OopsHelper.ico" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
@@ -68,7 +72,8 @@
                         Directory="ApplicationProgramsFolder"
                         Name="OopsHelper"
                         Target="[INSTALLDIR]OopsHelper.exe"
-                        WorkingDirectory="INSTALLDIR" />
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="OopsHelper.ico" />
               <RemoveFolder Id="RemoveApplicationProgramsFolder"
                             Directory="ApplicationProgramsFolder"
                             On="uninstall" />
@@ -84,7 +89,8 @@
                         Directory="DesktopFolder"
                         Name="OopsHelper"
                         Target="[INSTALLDIR]OopsHelper.exe"
-                        WorkingDirectory="INSTALLDIR" />
+                        WorkingDirectory="INSTALLDIR"
+                        Icon="OopsHelper.ico" />
               <RegistryValue Root="HKCU"
                              Key="Software\OopsHelper"
                              Name="DesktopShortcut"

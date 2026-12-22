@@ -268,10 +268,16 @@ mod tests {
                 .windows(2)
                 .all(|pair| version_tuple(&pair[0].version) > version_tuple(&pair[1].version))
         );
-        let sections = &releases[0].sections;
-        assert!(sections.len() >= 3, "{sections:?}");
+        // At least one bundled release exercises multi-section parsing,
+        // including the localized "新功能" heading. Patch releases may only
+        // contain a single 修复 section, so don't require it on the newest one.
+        let rich = releases
+            .iter()
+            .max_by_key(|release| release.sections.len())
+            .expect("releases is non-empty");
+        assert!(rich.sections.len() >= 3, "{:?}", rich.sections);
         assert!(
-            sections
+            rich.sections
                 .iter()
                 .any(|section| section.heading.contains("新功能"))
         );

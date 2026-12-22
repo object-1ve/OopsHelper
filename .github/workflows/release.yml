@@ -108,6 +108,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $exe)) { throw "Missing $exe" }
           $exeFull = (Resolve-Path -LiteralPath $exe).Path
           $licenseFull = (Resolve-Path -LiteralPath "LICENSE").Path
+          $iconFull = (Resolve-Path -LiteralPath "assets/logo.ico").Path
 
           $candle = (Get-Command candle.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
           $light = (Get-Command light.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
@@ -141,7 +142,7 @@ jobs:
           $wxs = (Resolve-Path -LiteralPath ".github/installer/installer.wxs").Path
           $wixobj = Join-Path $distDir "installer.wixobj"
           $msi = Join-Path $distDir "OopsHelper-$($env:VERSION)-windows-x64.msi"
-          & $candle -arch x64 "-dVersion=$versionNum" "-dSourceExe=$exeFull" "-dSourceLicense=$licenseFull" -out $wixobj $wxs
+          & $candle -arch x64 "-dVersion=$versionNum" "-dSourceExe=$exeFull" "-dSourceLicense=$licenseFull" "-dSourceIcon=$iconFull" -out $wixobj $wxs
           if ($LASTEXITCODE -ne 0) { throw "candle failed with exit code $LASTEXITCODE" }
           & $light -ext WixUIExtension -out $msi $wixobj
           if ($LASTEXITCODE -ne 0) { throw "light failed with exit code $LASTEXITCODE" }
