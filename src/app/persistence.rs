@@ -207,6 +207,8 @@ impl OopsHelper {
             token: self.saved_tokens.get(&Platform::GitHub).cloned(),
             gitlab_token: self.saved_tokens.get(&Platform::GitLab).cloned(),
             gitee_token: self.saved_tokens.get(&Platform::Gitee).cloned(),
+            omp_program: (!self.omp_program_setting.is_empty())
+                .then(|| self.omp_program_setting.clone()),
         };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);

@@ -9,6 +9,7 @@ use super::release::{
     ReleaseTrigger, AUTO_RELEASE_COMMITS_MAX, AUTO_RELEASE_INTERVAL_MAX_SECS,
     AUTO_RELEASE_INTERVAL_MIN_SECS,
 };
+use super::settings::parse_omp_program_input;
 use super::sidebar::issue_status_hints;
 use super::token;
 use super::widgets::{
@@ -478,6 +479,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
         auto_release_min_commits: Some(3),
         auto_release_close: Some(true),
         last_release_at: Some(last_release_at),
+        omp_program: Some("C:\\Tools\\omp.exe".into()),
         repos: Some(vec![
             "object-1ve/OopsEditor".into(),
             "object-1ve/OopsLauncher".into(),
@@ -496,6 +498,7 @@ fn config_roundtrips_saved_token_and_keeps_old_configs() {
     assert_eq!(back.auto_release_interval_secs, Some(7200));
     assert_eq!(back.auto_release_min_commits, Some(3));
     assert_eq!(back.auto_release_close, Some(true));
+    assert_eq!(back.omp_program.as_deref(), Some("C:\\Tools\\omp.exe"));
     assert_eq!(
         back.last_release_at
             .as_ref()
@@ -886,6 +889,26 @@ fn auto_release_trigger_uses_interval_or_commit_count() {
     );
     assert_eq!(release_interval_remaining_secs(None, 10_000, 3600), Some(0));
     assert_eq!(release_interval_remaining_secs(None, 10_000, 0), None);
+}
+
+#[test]
+fn omp_program_input_accepts_empty_command_and_existing_path() {
+    assert_eq!(parse_omp_program_input("   "), Ok(String::new()));
+    assert_eq!(parse_omp_program_input(" omp "), Ok("omp".to_string()));
+    assert_eq!(parse_omp_program_input("\"omp\""), Ok("omp".to_string()));
+    assert!(parse_omp_program_input("D:\\definitely-missing-omp.exe").is_err());
+
+    let file = std::env::temp_dir().join(format!(
+        "oopshelper-omp-test-{}.exe",
+        std::process::id()
+    ));
+    std::fs::write(&file, b"fake").unwrap();
+    let quoted = format!("\"{}\"", file.to_string_lossy());
+    assert_eq!(
+        parse_omp_program_input(&quoted),
+        Ok(file.to_string_lossy().into_owned())
+    );
+    let _ = std::fs::remove_file(&file);
 }
 
 #[test]

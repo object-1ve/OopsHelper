@@ -251,15 +251,6 @@ impl OopsHelper {
             .child(auto_row)
             .child(resume_row)
             .child(poll_row)
-            .child(
-                div()
-                    .px(px(2.))
-                    .min_w(px(0.))
-                    .truncate()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme::TEXT_DIM))
-                    .child(format!("omp: {}", self.omp_program)),
-            )
             .when(self.dispatch_error.is_some(), |element| {
                 element.child(
                     div()

@@ -22,6 +22,7 @@ use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
 use crate::forge::{self, Platform};
 use crate::input::TextInput;
+use crate::omp;
 use crate::theme;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -29,6 +30,7 @@ pub(super) enum SettingsTab {
     #[default]
     Tokens,
     Repos,
+    Omp,
     Polling,
     Release,
     Update,
@@ -36,9 +38,10 @@ pub(super) enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 6] = [
+    const ALL: [SettingsTab; 7] = [
         SettingsTab::Tokens,
         SettingsTab::Repos,
+        SettingsTab::Omp,
         SettingsTab::Polling,
         SettingsTab::Release,
         SettingsTab::Update,
@@ -49,6 +52,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "Token",
             SettingsTab::Repos => "仓库",
+            SettingsTab::Omp => "OMP",
             SettingsTab::Polling => "拉取",
             SettingsTab::Release => "发版",
             SettingsTab::Update => "更新",
@@ -60,6 +64,7 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "平台 Token",
             SettingsTab::Repos => "代码仓库",
+            SettingsTab::Omp => "OMP 修复引擎",
             SettingsTab::Polling => "定时拉取",
             SettingsTab::Release => "自动发版",
             SettingsTab::Update => "软件更新",
@@ -71,12 +76,28 @@ impl SettingsTab {
         match self {
             SettingsTab::Tokens => "settings-tab-tokens",
             SettingsTab::Repos => "settings-tab-repos",
+            SettingsTab::Omp => "settings-tab-omp",
             SettingsTab::Polling => "settings-tab-polling",
             SettingsTab::Release => "settings-tab-release",
             SettingsTab::Update => "settings-tab-update",
             SettingsTab::About => "settings-tab-about",
         }
     }
+}
+
+/// Validate the Settings → OMP path input. Empty means auto-detect; bare
+/// command names are accepted, explicit paths must exist as files.
+pub(super) fn parse_omp_program_input(text: &str) -> Result<String, String> {
+    let trimmed = text.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if (trimmed.contains('/') || trimmed.contains('\\'))
+        && !std::path::Path::new(trimmed).is_file()
+    {
+        return Err(format!("omp 可执行文件不存在：{trimmed}"));
+    }
+    Ok(trimmed.to_string())
 }
 
 impl OopsHelper {
@@ -87,6 +108,7 @@ impl OopsHelper {
         self.sync_settings_dir_inputs(cx);
         self.sync_poll_interval_input(cx);
         self.sync_auto_release_inputs(cx);
+        self.sync_omp_program_input(cx);
         self.settings_error = None;
         self.settings_open = true;
         cx.notify();
@@ -102,7 +124,35 @@ impl OopsHelper {
         self.sync_token_inputs(cx);
         self.sync_poll_interval_input(cx);
         self.sync_auto_release_inputs(cx);
+        self.sync_omp_program_input(cx);
         cx.notify();
+    }
+
+    /// Reset the OMP path input to the currently saved value.
+    fn sync_omp_program_input(&mut self, cx: &mut Context<Self>) {
+        let text = self.omp_program_setting.clone();
+        if self.omp_program_input.read(cx).content() != text {
+            self.omp_program_input
+                .update(cx, |input, cx| input.set_content(text, cx));
+        }
+    }
+
+    /// Validate and apply the OMP path input; keeps the modal open on error.
+    fn apply_omp_program_input(&mut self, cx: &mut Context<Self>) -> bool {
+        let raw = self.omp_program_input.read(cx).content().trim().to_string();
+        match parse_omp_program_input(&raw) {
+            Ok(program) => {
+                self.omp_program_setting = program.clone();
+                self.omp_program = omp::effective_omp_program(Some(&program));
+                self.settings_error = None;
+                true
+            }
+            Err(message) => {
+                self.settings_error = Some(message);
+                cx.notify();
+                false
+            }
+        }
     }
 
     /// Reset the poll interval input to the currently saved value.
@@ -328,6 +378,11 @@ impl OopsHelper {
             cx.notify();
             return;
         }
+        if !self.apply_omp_program_input(cx) {
+            self.settings_tab = SettingsTab::Omp;
+            cx.notify();
+            return;
+        }
         for platform in Platform::ALL {
             let Some(input) = self.token_inputs.get(&platform).cloned() else {
                 continue;
@@ -456,6 +511,7 @@ impl OopsHelper {
         let content: Div = match self.settings_tab {
             SettingsTab::Tokens => self.render_settings_tokens(cx),
             SettingsTab::Repos => self.render_settings_repos(cx),
+            SettingsTab::Omp => self.render_settings_omp(cx),
             SettingsTab::Polling => self.render_settings_polling(cx),
             SettingsTab::Release => self.render_settings_release(cx),
             SettingsTab::Update => self.render_settings_update_tab(cx),
@@ -464,7 +520,10 @@ impl OopsHelper {
 
         let footer: Div = if matches!(
             self.settings_tab,
-            SettingsTab::Tokens | SettingsTab::Polling | SettingsTab::Release
+            SettingsTab::Tokens
+                | SettingsTab::Polling
+                | SettingsTab::Release
+                | SettingsTab::Omp
         ) {
             div()
                 .flex()
@@ -739,6 +798,55 @@ impl OopsHelper {
                                 this.add_repo_from_settings(cx)
                             })),
                     ),
+            )
+            .when(self.settings_error.is_some(), |element| {
+                element.child(
+                    div()
+                        .text_size(px(11.))
+                        .line_height(px(17.))
+                        .text_color(rgb(theme::ERROR))
+                        .child(self.settings_error.clone().unwrap_or_default()),
+                )
+            })
+    }
+
+    fn render_settings_omp(&self, _cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("omp 用于自动修复 issue。填写 omp 可执行文件路径；留空时自动检测（环境变量 OMP_BIN → %LOCALAPPDATA%\\Tern\\omp\\bin\\omp.exe → PATH 中的 omp）。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(field_label("OMP 可执行文件路径"))
+                    .child(self.omp_program_input.clone())
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .line_height(px(18.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child("可填写绝对路径（如 C:\\Tools\\omp.exe）或命令名（如 omp）；修改后对新派发的任务生效。"),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::FRAME))
+                    .text_size(px(11.))
+                    .line_height(px(17.))
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(format!("当前生效：{}", self.omp_program)),
             )
             .when(self.settings_error.is_some(), |element| {
                 element.child(

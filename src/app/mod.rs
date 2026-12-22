@@ -193,6 +193,9 @@ struct SavedConfig {
     gitlab_token: Option<String>,
     #[serde(default)]
     gitee_token: Option<String>,
+    /// Configured omp executable path; empty/None means auto-detect.
+    #[serde(default)]
+    omp_program: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -394,7 +397,11 @@ pub struct OopsHelper {
     update_generation: u64,
     update_apply_error: Option<String>,
 
+    /// Effective omp executable used when spawning runs.
     omp_program: String,
+    /// User-configured omp path (empty = auto-detect).
+    omp_program_setting: String,
+    omp_program_input: Entity<TextInput>,
     auto_dispatch: bool,
     auto_resume: bool,
     auto_poll: bool,
@@ -522,6 +529,20 @@ impl OopsHelper {
             .unwrap_or(DEFAULT_AUTO_RELEASE_MIN_COMMITS);
         let auto_release_close = saved.auto_release_close.unwrap_or(false);
         let last_release_at = saved.last_release_at.unwrap_or_default();
+        let omp_program_setting = saved
+            .omp_program
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let omp_program = omp::effective_omp_program(Some(&omp_program_setting));
+        let omp_program_input = cx.new(|cx| {
+            TextInput::new(
+                "omp 可执行文件路径，留空自动检测",
+                omp_program_setting.clone(),
+                cx,
+            )
+        });
         let repo_path_input = cx.new(|cx| {
             TextInput::new("本地仓库路径，如 D:\\repos\\my-repo", "", cx)
         });
@@ -576,7 +597,9 @@ impl OopsHelper {
             update_cancel: None,
             update_generation: 0,
             update_apply_error: updater::take_apply_error(),
-            omp_program: omp::resolve_omp_program(),
+            omp_program,
+            omp_program_setting,
+            omp_program_input,
             auto_dispatch,
             auto_resume,
             auto_poll,

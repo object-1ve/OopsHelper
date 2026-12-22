@@ -273,6 +273,16 @@ pub fn new_session_id() -> String {
     )
 }
 
+/// Effective omp executable: a configured path/command when non-empty,
+/// otherwise the auto-detected default.
+pub fn effective_omp_program(configured: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(resolve_omp_program)
+}
+
 /// Resolve the omp executable: `OMP_BIN` override, then the Tern install
 /// location (works when the GUI is launched outside an omp shell), then PATH.
 pub fn resolve_omp_program() -> String {
