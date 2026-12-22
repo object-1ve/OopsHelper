@@ -3,13 +3,12 @@
 //! writes and git pushes happen only after an explicit user confirmation.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 
 use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
 use super::token;
 use super::widgets::now_hms;
-use super::{OopsHelper, PublishAction, PublishConfirm, RunEntry};
+use super::{OopsHelper, PublishAction, PublishConfirm, RepoPathAction, RunEntry};
 use crate::forge::{self, CommentInfo, IssueNumber, Platform};
 use crate::omp::RunStatus;
 use crate::publish::{self, PublishBatchRequest, PublishItem};
@@ -58,6 +57,17 @@ impl OopsHelper {
             return;
         };
         if !Self::run_publishable(entry) {
+            return;
+        }
+        if self.resolve_run_repo_dir(&key).is_err() {
+            self.open_repo_path_prompt(
+                &key.0,
+                RepoPathAction::Publish {
+                    key: key.clone(),
+                    close,
+                },
+                cx,
+            );
             return;
         }
         if !self.has_token_or_cli(&key.0) {
@@ -208,6 +218,12 @@ impl OopsHelper {
         let keys = self.batch_publishable_keys();
         if keys.is_empty() {
             return;
+        }
+        for key in &keys {
+            if self.resolve_run_repo_dir(key).is_err() {
+                self.open_repo_path_prompt(&key.0, RepoPathAction::BatchPublish { close }, cx);
+                return;
+            }
         }
         let keys = self.split_keys_by_token(keys);
         if keys.is_empty() {
@@ -471,7 +487,6 @@ impl OopsHelper {
 
         // Owned snapshot of every publishable item in this batch.
         let mut batch_items: Vec<(IssueNumber, String, Option<u64>)> = Vec::new();
-        let mut repo_dir: Option<PathBuf> = None;
         for number in &numbers {
             let key = (repo.clone(), number.clone());
             let Some(entry) = self.runs.get(&key) else {
@@ -480,23 +495,34 @@ impl OopsHelper {
             if !Self::run_publishable(entry) {
                 continue;
             }
-            repo_dir = Some(entry.repo_dir.clone());
             batch_items.push((number.clone(), entry.final_answer.clone(), entry.comment_id));
         }
-        let Some(repo_dir) = repo_dir else {
+        let Some(first_number) = batch_items.first().map(|(number, _, _)| number.clone()) else {
             if auto_release {
                 self.auto_release_in_flight = false;
             }
             return false;
         };
-        if batch_items.is_empty() {
-            if auto_release {
-                self.auto_release_in_flight = false;
+        let repo_dir = match self.resolve_run_repo_dir(&(repo.clone(), first_number)) {
+            Ok(dir) => dir,
+            Err(message) => {
+                for (number, _, _) in &batch_items {
+                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
+                        entry.publish_error = Some(message.clone());
+                    }
+                }
+                if auto_release {
+                    self.auto_release_in_flight = false;
+                    self.auto_release_last_attempt = Some(std::time::Instant::now());
+                    self.auto_release_error = Some(message);
+                }
+                cx.notify();
+                return false;
             }
-            return false;
-        }
+        };
         for (number, _, _) in &batch_items {
             if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
+                entry.repo_dir = repo_dir.clone();
                 entry.publishing = true;
                 entry.publish_error = None;
             }

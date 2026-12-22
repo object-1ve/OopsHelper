@@ -265,6 +265,9 @@ impl Render for OopsHelper {
                     .is_some_and(|confirm| confirm.batch),
                 |element| element.child(self.render_batch_confirm(cx)),
             )
+            .when(self.repo_path_prompt.is_some(), |element| {
+                element.child(self.render_repo_path_prompt(cx))
+            })
             .when(self.changelog_open, |element| {
                 element.child(self.render_changelog(cx))
             })

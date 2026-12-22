@@ -6,6 +6,7 @@ use super::markdown::{
     MAX_SESSION_LINES, parse_session_output, render_markdown, render_session_items,
     strip_trailing_answer,
 };
+use super::persistence::validate_local_repo;
 use super::runs::is_resumable;
 use super::widgets::{
     format_duration, parse_hex_color, readable_label_color, run_status_style, short_date,
@@ -640,16 +641,12 @@ impl OopsHelper {
                         .child(error.clone()),
                 );
             }
-            let repo_dir_text = if self.repo_dir_target.as_deref() == Some(repo) {
-                self.repo_dir_input.read(cx).content().trim().to_string()
-            } else {
-                self.repo_dirs
-                    .get(repo)
-                    .map(|dir| dir.trim().to_string())
-                    .unwrap_or_default()
-            };
-            let hint = if repo_dir_text.is_empty() {
-                "尚未配置本地仓库。请在左侧栏或设置 → 仓库中填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
+            let has_repo_dir = self
+                .repo_dirs
+                .get(repo)
+                .is_some_and(|raw| validate_local_repo(raw).is_ok());
+            let hint = if !has_repo_dir {
+                "尚未配置本地仓库。点击右上角「交给 omp 修复」时会弹窗填写或选择本地仓库路径，也可在设置 → 仓库中配置。"
                     .to_string()
             } else {
                 format!(

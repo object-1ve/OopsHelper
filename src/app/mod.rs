@@ -10,6 +10,7 @@
 //! - `sidebar.rs`: left sidebar (repo/filters/issue list)
 //! - `detail.rs`: issue detail view and omp run card
 //! - `settings.rs`: settings modal (left sidebar: platform tokens, repos, update, about)
+//! - `repo_path.rs`: on-demand local repo path prompt (manual input or directory picker)
 //! - `update.rs`: in-app software update (check, download, cancel, apply on restart)
 //! - `changelog.rs`: changelog overlay (bundled CHANGELOG.md, opened from settings)
 //! - `shell.rs`: main layout, empty/loading/error states, status bar, `Render` impl
@@ -22,6 +23,7 @@ mod persistence;
 mod poll;
 mod publish;
 mod release;
+mod repo_path;
 mod runs;
 mod settings;
 mod shell;
@@ -345,11 +347,32 @@ struct PublishConfirm {
     batch: bool,
 }
 
+/// Action resumed after the user saves a missing local repo path.
+#[derive(Clone)]
+enum RepoPathAction {
+    Dispatch { key: (String, IssueNumber) },
+    Resume { key: (String, IssueNumber) },
+    Publish { key: (String, IssueNumber), close: bool },
+    BatchPublish { close: bool },
+    AutoDispatch,
+}
+
+/// On-demand modal asking for the local Git clone directory of one repo.
+#[derive(Clone)]
+struct RepoPathPrompt {
+    repo: String,
+    action: RepoPathAction,
+    error: Option<String>,
+    picking: bool,
+}
+
 pub struct OopsHelper {
     repo_input: Entity<TextInput>,
     token_inputs: HashMap<Platform, Entity<TextInput>>,
     filter_input: Entity<TextInput>,
-    repo_dir_input: Entity<TextInput>,
+    /// Input inside the on-demand local repo path modal.
+    repo_path_input: Entity<TextInput>,
+    repo_path_prompt: Option<RepoPathPrompt>,
     settings_repo_input: Entity<TextInput>,
     poll_interval_input: Entity<TextInput>,
     auto_release_interval_input: Entity<TextInput>,
@@ -403,8 +426,6 @@ pub struct OopsHelper {
     state_filter: StateFilter,
     repos: Vec<String>,
     repo_dirs: HashMap<String, String>,
-    /// Repo currently bound to the sidebar local-path input.
-    repo_dir_target: Option<String>,
     selected: Option<(String, IssueNumber)>,
 
     error: Option<String>,
@@ -429,11 +450,6 @@ impl OopsHelper {
         let repos = normalize_repo_list(saved_repos, &repo);
         let repo_dirs =
             normalize_repo_dirs(saved.repo_dirs.clone(), saved.local_repo_dir.as_deref(), &repo);
-        let initial_dir_repo = repos.first().cloned().unwrap_or_else(|| repo.clone());
-        let local_repo_dir = repo_dirs
-            .get(&initial_dir_repo)
-            .cloned()
-            .unwrap_or_default();
         let state_filter = match saved.state.as_deref() {
             Some("closed") => StateFilter::Closed,
             Some("all") => StateFilter::All,
@@ -506,8 +522,8 @@ impl OopsHelper {
             .unwrap_or(DEFAULT_AUTO_RELEASE_MIN_COMMITS);
         let auto_release_close = saved.auto_release_close.unwrap_or(false);
         let last_release_at = saved.last_release_at.unwrap_or_default();
-        let repo_dir_input = cx.new(|cx| {
-            TextInput::new("本地克隆路径，如 D:\\repos\\my-repo", local_repo_dir, cx)
+        let repo_path_input = cx.new(|cx| {
+            TextInput::new("本地仓库路径，如 D:\\repos\\my-repo", "", cx)
         });
         let poll_interval_input = cx.new(|cx| {
             TextInput::new(
@@ -541,7 +557,8 @@ impl OopsHelper {
             repo_input,
             token_inputs,
             filter_input,
-            repo_dir_input,
+            repo_path_input,
+            repo_path_prompt: None,
             settings_repo_input,
             poll_interval_input,
             auto_release_interval_input,
@@ -589,7 +606,6 @@ impl OopsHelper {
             state_filter,
             repos,
             repo_dirs,
-            repo_dir_target: Some(initial_dir_repo),
             selected: None,
             error: None,
             last_loaded: None,
@@ -703,10 +719,6 @@ impl OopsHelper {
         issue.map(|issue| (repo.as_str(), issue))
     }
 
-    pub(super) fn selected_repo(&self) -> Option<&str> {
-        self.selected.as_ref().map(|(repo, _)| repo.as_str())
-    }
-
     /// Keep the current selection if it still exists; otherwise select the
     /// first issue of the unified list.
     pub(super) fn ensure_selection(&mut self) {
@@ -725,38 +737,30 @@ impl OopsHelper {
             .map(|(repo, issue)| (repo.to_string(), issue.number.clone()));
     }
 
-    /// Point the sidebar local-path input at the selected issue's repo (or the
-    /// first configured repo), saving edits for the previous target first.
-    pub(super) fn sync_repo_dir_input(&mut self, cx: &mut Context<Self>) {
-        let next = self
-            .selected_repo()
-            .map(str::to_string)
-            .or_else(|| self.repos.first().cloned());
-        if next == self.repo_dir_target {
-            return;
-        }
-        self.remember_repo_dir(cx);
-        self.repo_dir_target = next.clone();
-        let dir = next
-            .as_deref()
-            .and_then(|repo| self.repo_dirs.get(repo))
-            .cloned()
-            .unwrap_or_default();
-        if self.repo_dir_input.read(cx).content() != dir {
-            self.repo_dir_input
-                .update(cx, |input, cx| input.set_content(dir, cx));
-        }
-    }
-
-    /// Validate and return the local clone directory for `repo`.
-    pub(super) fn repo_dir_for(
-        &mut self,
-        repo: &str,
-        cx: &mut Context<Self>,
-    ) -> Result<PathBuf, String> {
-        self.remember_repo_dir(cx);
+    /// Validate and return the configured local clone directory for `repo`.
+    pub(super) fn repo_dir_for(&self, repo: &str) -> Result<PathBuf, String> {
         let raw = self.repo_dirs.get(repo).cloned().unwrap_or_default();
         validate_local_repo(&raw).map_err(|message| format!("{repo}：{message}"))
+    }
+
+    /// Resolve the local clone directory for a run, preferring the configured
+    /// per-repo path and falling back to the path stored on the run entry.
+    pub(super) fn resolve_run_repo_dir(
+        &mut self,
+        key: &(String, IssueNumber),
+    ) -> Result<PathBuf, String> {
+        if let Ok(dir) = self.repo_dir_for(&key.0) {
+            if let Some(entry) = self.runs.get_mut(key) {
+                entry.repo_dir = dir.clone();
+            }
+            return Ok(dir);
+        }
+        if let Some(entry) = self.runs.get(key) {
+            if entry.repo_dir.is_dir() && entry.repo_dir.join(".git").exists() {
+                return Ok(entry.repo_dir.clone());
+            }
+        }
+        Err(format!("未配置有效的本地仓库路径：{}", key.0))
     }
 
     pub(super) fn token_for_platform(&self, platform: Platform) -> Option<String> {
@@ -806,7 +810,6 @@ impl OopsHelper {
         for repo in self.repos.clone() {
             self.refresh_repo(repo, cx);
         }
-        self.sync_repo_dir_input(cx);
         cx.notify();
     }
 
@@ -898,7 +901,6 @@ impl OopsHelper {
                         this.ensure_selection();
                     }
                 }
-                this.sync_repo_dir_input(cx);
                 cx.notify();
             });
         })
@@ -994,7 +996,6 @@ impl OopsHelper {
                     this.ensure_selection();
                     this.last_loaded = Some(now_hms());
                     this.auto_dispatch_pending(cx);
-                    this.sync_repo_dir_input(cx);
                     cx.notify();
                 });
             })
@@ -1017,7 +1018,6 @@ impl OopsHelper {
         self.dispatch_error = None;
         self.publish_confirm = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
-        self.sync_repo_dir_input(cx);
         cx.notify();
     }
 

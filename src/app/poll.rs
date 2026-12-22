@@ -371,7 +371,6 @@ impl OopsHelper {
                     self.ensure_selection();
                     self.auto_dispatch_pending(cx);
                 }
-                self.sync_repo_dir_input(cx);
                 cx.notify();
             }
             Err(err) => {

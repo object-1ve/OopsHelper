@@ -8,7 +8,7 @@ use gpui::{Context, Window};
 
 use super::persistence::{artifact_paths, validate_local_repo};
 use super::token;
-use super::{OopsHelper, RunEntry};
+use super::{OopsHelper, RepoPathAction, RunEntry};
 use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::{self, RunControl, RunStatus};
 
@@ -137,16 +137,25 @@ impl OopsHelper {
     }
 
     pub(super) fn resume_issue(&mut self, key: (String, IssueNumber), cx: &mut Context<Self>) {
-        let Some(entry) = self.runs.get_mut(&key) else {
+        let Some(entry) = self.runs.get(&key) else {
             return;
         };
         if !is_resumable(entry.status) {
             return;
         }
-        if !entry.repo_dir.is_dir() || !entry.repo_dir.join(".git").exists() {
-            let message = format!("本地仓库路径无效：{}", entry.repo_dir.display());
-            self.dispatch_error = Some(message);
-            cx.notify();
+        if self.resolve_run_repo_dir(&key).is_err() {
+            self.dispatch_error = None;
+            self.open_repo_path_prompt(
+                &key.0,
+                RepoPathAction::Resume { key: key.clone() },
+                cx,
+            );
+            return;
+        }
+        let Some(entry) = self.runs.get_mut(&key) else {
+            return;
+        };
+        if !is_resumable(entry.status) {
             return;
         }
         entry.status = RunStatus::Queued;
@@ -169,7 +178,6 @@ impl OopsHelper {
         if !self.auto_dispatch || self.shutting_down {
             return;
         }
-        self.remember_repo_dir(cx);
         let mut targets: Vec<(String, Vec<Issue>, Result<PathBuf, String>)> = Vec::new();
         for repo in self.repos.clone() {
             let Some(poll) = self.repo_polls.get(&repo) else {
@@ -186,6 +194,7 @@ impl OopsHelper {
         }
         let mut added = 0usize;
         let mut dispatch_error = None;
+        let mut missing_repo: Option<String> = None;
         for (repo, issues, dir) in targets {
             let candidates = pending_open_issues(&issues, |number| {
                 self.runs.contains_key(&(repo.clone(), number.clone()))
@@ -195,6 +204,9 @@ impl OopsHelper {
                 Err(message) => {
                     if !candidates.is_empty() {
                         dispatch_error = Some(format!("自动派发已暂停（{repo}）：{message}"));
+                        if missing_repo.is_none() {
+                            missing_repo = Some(repo);
+                        }
                     }
                     continue;
                 }
@@ -217,6 +229,12 @@ impl OopsHelper {
         }
         if let Some(error) = dispatch_error {
             self.dispatch_error = Some(error);
+            if let Some(repo) = missing_repo {
+                if self.repo_path_prompt.is_none() {
+                    self.open_repo_path_prompt(&repo, RepoPathAction::AutoDispatch, cx);
+                    return;
+                }
+            }
             cx.notify();
         }
     }
@@ -240,11 +258,15 @@ impl OopsHelper {
             Some(status) if status.is_active() => return,
             _ => {}
         }
-        let repo_dir = match self.repo_dir_for(&repo, cx) {
+        let repo_dir = match self.repo_dir_for(&repo) {
             Ok(dir) => dir,
-            Err(message) => {
-                self.dispatch_error = Some(message);
-                cx.notify();
+            Err(_) => {
+                self.dispatch_error = None;
+                self.open_repo_path_prompt(
+                    &repo,
+                    RepoPathAction::Dispatch { key: key.clone() },
+                    cx,
+                );
                 return;
             }
         };

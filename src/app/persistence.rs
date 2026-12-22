@@ -156,7 +156,7 @@ pub(super) fn artifact_paths(repo: &str, number: &IssueNumber) -> (PathBuf, Path
 pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
-        return Err("请先在左侧或设置中填写本地仓库路径（Git 仓库根目录）".to_string());
+        return Err("请填写本地仓库路径（Git 仓库根目录）".to_string());
     }
     let path = PathBuf::from(trimmed);
     if !path.is_dir() {
@@ -179,17 +179,7 @@ pub(super) fn set_repo_dir(repo_dirs: &mut HashMap<String, String>, repo: &str, 
 }
 
 impl OopsHelper {
-    /// Copy the local repo path input into the per-repo map for its target repo.
-    pub(super) fn remember_repo_dir(&mut self, cx: &mut Context<Self>) {
-        let Some(repo) = self.repo_dir_target.clone() else {
-            return;
-        };
-        let dir = self.repo_dir_input.read(cx).content().trim().to_string();
-        set_repo_dir(&mut self.repo_dirs, &repo, &dir);
-    }
-
-    pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
-        self.remember_repo_dir(cx);
+    pub(super) fn save_config(&mut self, _cx: &mut Context<Self>) {
         let Some(path) = config_path() else {
             return;
         };

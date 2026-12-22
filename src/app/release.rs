@@ -206,6 +206,15 @@ impl OopsHelper {
             ) else {
                 continue;
             };
+            if self
+                .resolve_run_repo_dir(&(repo.clone(), numbers[0].clone()))
+                .is_err()
+            {
+                self.auto_release_error =
+                    Some(format!("{repo}：未配置有效的本地仓库路径"));
+                self.auto_release_last_attempt = Some(Instant::now());
+                continue;
+            }
             let platform = Platform::from_repo(&repo);
             if self.current_token_for(&repo).is_none() && !token::supports_cli(platform) {
                 token_error = Some(token::token_required_message(platform, "自动发版"));

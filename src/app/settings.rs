@@ -84,7 +84,6 @@ impl OopsHelper {
         self.sync_token_inputs(cx);
         self.settings_repo_input
             .update(cx, |input, cx| input.set_content("", cx));
-        self.remember_repo_dir(cx);
         self.sync_settings_dir_inputs(cx);
         self.sync_poll_interval_input(cx);
         self.sync_auto_release_inputs(cx);
@@ -259,12 +258,6 @@ impl OopsHelper {
             return;
         }
         set_repo_dir(&mut self.repo_dirs, repo, &dir);
-        if self.repo_dir_target.as_deref() == Some(repo)
-            && self.repo_dir_input.read(cx).content() != dir
-        {
-            self.repo_dir_input
-                .update(cx, |input, cx| input.set_content(dir, cx));
-        }
     }
 
     pub(super) fn add_repo_from_settings(&mut self, cx: &mut Context<Self>) {
@@ -306,9 +299,6 @@ impl OopsHelper {
         {
             self.selected = None;
         }
-        if self.repo_dir_target.as_deref() == Some(repo) {
-            self.repo_dir_target = None;
-        }
         let added_fallback = if self.repos.is_empty() {
             self.repos.push(DEFAULT_REPO.to_string());
             true
@@ -323,7 +313,6 @@ impl OopsHelper {
         }
         self.merge_persisted_issues();
         self.ensure_selection();
-        self.sync_repo_dir_input(cx);
         self.save_config(cx);
         cx.notify();
     }
@@ -658,7 +647,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径。未配置路径时，在派发修复、继续修复或发布时会弹窗让你输入或选择目录。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
             )
             .child(
                 div()

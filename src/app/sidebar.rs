@@ -3,8 +3,7 @@
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 
 use super::widgets::{
-    field_label, format_duration_compact, parse_hex_color, run_status_style, short_date, state_dot,
-    status_chip,
+    format_duration_compact, parse_hex_color, run_status_style, short_date, state_dot, status_chip,
 };
 use super::{OopsHelper, RunEntry, StateFilter};
 use crate::omp::RunStatus;
@@ -237,11 +236,6 @@ impl OopsHelper {
                     }),
             );
 
-        let dir_label = match self.repo_dir_target.as_deref() {
-            Some(repo) if !repo.is_empty() => format!("本地仓库路径（{repo}）"),
-            _ => "本地仓库路径（OMP 工作目录）".to_string(),
-        };
-
         let controls = div()
             .flex_none()
             .px(px(14.))
@@ -254,8 +248,6 @@ impl OopsHelper {
             .child(state_tabs)
             .child(self.filter_input.clone())
             .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
-            .child(field_label(dir_label))
-            .child(self.repo_dir_input.clone())
             .child(auto_row)
             .child(resume_row)
             .child(poll_row)
