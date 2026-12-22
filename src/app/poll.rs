@@ -253,17 +253,10 @@ impl OopsHelper {
         ))
     }
 
-    /// Latest polling error to surface in the status bar: the active repo
-    /// first, then any other monitored repo in key order.
+    /// Latest polling error to surface in the status bar (configured repos in
+    /// key order).
     pub(super) fn poll_error_summary(&self) -> Option<&str> {
-        if let Some(error) = self
-            .repo_polls
-            .get(&self.repo)
-            .and_then(|poll| poll.error.as_deref())
-        {
-            return Some(error);
-        }
-        let mut repos: Vec<&String> = self.repo_polls.keys().collect();
+        let mut repos: Vec<&String> = self.repos.iter().collect();
         repos.sort();
         repos
             .into_iter()
@@ -273,8 +266,8 @@ impl OopsHelper {
     fn poll_due(&mut self) -> Option<PollRequest> {
         if !self.auto_poll
             || self.shutting_down
-            || self.loading
-            || self.loading_more
+            || self.is_loading()
+            || self.is_loading_more()
             || self.poll_in_flight_repo.is_some()
         {
             return None;
@@ -310,21 +303,13 @@ impl OopsHelper {
             }
         }
         let (repo, _) = selected?;
-        let state = if repo == self.repo {
-            self.state_filter.query().to_string()
-        } else {
-            "open".to_string()
-        };
-        let since = if repo == self.repo {
-            poll_since(&self.issues)
-        } else {
-            poll_since(
-                self.repo_polls
-                    .get(&repo)
-                    .map(|poll| poll.issues.as_slice())
-                    .unwrap_or(&[]),
-            )
-        };
+        let state = self.state_filter.query().to_string();
+        let since = poll_since(
+            self.repo_polls
+                .get(&repo)
+                .map(|poll| poll.issues.as_slice())
+                .unwrap_or(&[]),
+        );
         let etag = self.poll_etags.get(&(repo.clone(), state.clone())).cloned();
         let token = self.current_token_for(&repo);
         let poll = self.repo_polls.entry(repo.clone()).or_default();
@@ -352,82 +337,51 @@ impl OopsHelper {
             .repo_polls
             .get(&request.repo)
             .map_or(0, |poll| poll.generation);
-        if request.generation != current_generation || !self.repos.contains(&request.repo) {
-            return;
-        }
-        let active = request.repo == self.repo;
-        if active && request.state != self.state_filter.query() {
+        if request.generation != current_generation
+            || !self.repos.contains(&request.repo)
+            || request.state != self.state_filter.query()
+        {
             return;
         }
         match result {
             Ok(data) => {
-                if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
-                    poll.failures = 0;
-                    poll.error = None;
-                }
                 if let Some(etag) = data.etag.clone() {
                     self.poll_etags
                         .insert((request.repo.clone(), request.state.clone()), etag);
                 }
-                if active {
-                    self.error = None;
-                    if data.not_modified {
-                        self.last_loaded = Some(now_hms());
-                    } else if data.has_more {
-                        // More than one page changed since the last poll: the
-                        // response is the new page 1, so reset pagination.
-                        self.issues = data.issues;
-                        self.page = 1;
-                        self.has_more = true;
-                        self.merge_persisted_issues();
-                        if !self
-                            .issues
-                            .iter()
-                            .any(|issue| Some(issue.id) == self.selected_id)
-                        {
-                            self.selected_id = self.issues.first().map(|issue| issue.id);
+                let not_modified = data.not_modified;
+                if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
+                    poll.failures = 0;
+                    poll.error = None;
+                    if !not_modified {
+                        if data.has_more {
+                            // More than one page changed since the last poll:
+                            // the response is the new page 1, so reset pagination.
+                            poll.issues = data.issues;
+                            poll.page = 1;
+                            poll.has_more = true;
+                        } else {
+                            merge_poll_issues(&mut poll.issues, data.issues, &request.state);
                         }
-                        self.last_loaded = Some(now_hms());
-                        self.auto_dispatch_pending(cx);
-                    } else {
-                        merge_poll_issues(&mut self.issues, data.issues, &request.state);
-                        self.merge_persisted_issues();
-                        if !self
-                            .issues
-                            .iter()
-                            .any(|issue| Some(issue.id) == self.selected_id)
-                        {
-                            self.selected_id = self.issues.first().map(|issue| issue.id);
-                        }
-                        self.last_loaded = Some(now_hms());
-                        self.auto_dispatch_pending(cx);
                     }
-                } else if !data.not_modified {
-                    let poll = self.repo_polls.entry(request.repo.clone()).or_default();
-                    if data.has_more {
-                        poll.issues = data.issues;
-                    } else {
-                        merge_poll_issues(&mut poll.issues, data.issues, &request.state);
-                    }
+                }
+                self.last_loaded = Some(now_hms());
+                if !not_modified {
+                    self.merge_persisted_issues();
+                    self.ensure_selection();
                     self.auto_dispatch_pending(cx);
                 }
+                self.sync_repo_dir_input(cx);
                 cx.notify();
             }
             Err(err) => {
-                let message = if active {
-                    format!("定时拉取失败：{err}")
-                } else {
-                    format!("定时拉取失败（{}）：{err}", request.repo)
-                };
+                let message = format!("定时拉取失败（{}）：{err}", request.repo);
                 if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
                     poll.failures = poll.failures.saturating_add(1);
                     if is_rate_limit_error(&err) {
                         poll.failures = poll.failures.max(POLL_RATE_LIMIT_FAILURES);
                     }
                     poll.error = Some(message);
-                }
-                if active && self.issues.is_empty() {
-                    self.error = Some(err);
                 }
                 cx.notify();
             }

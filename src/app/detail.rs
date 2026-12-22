@@ -17,8 +17,13 @@ use crate::omp::RunStatus;
 use crate::theme;
 
 impl OopsHelper {
-    pub(super) fn render_run_card(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
-        let key = (self.repo.clone(), issue.number.clone());
+    pub(super) fn render_run_card(
+        &self,
+        repo: &str,
+        issue: &Issue,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let key = (repo.to_string(), issue.number.clone());
         let run = self.runs.get(&key);
         let mut card = div()
             .w_full()
@@ -108,6 +113,7 @@ impl OopsHelper {
 
             if is_resumable(entry.status) {
                 let issue_number = issue.number.clone();
+                let resume_key = key.clone();
                 let (note, note_color) = if entry.status == RunStatus::Paused {
                     (
                         "omp 会话已暂停并保存在本地，可继续同一会话（重启后的自动继续由左侧开关控制）。",
@@ -143,7 +149,7 @@ impl OopsHelper {
                                 .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                                 .child("继续修复")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.resume_issue(issue_number.clone(), cx)
+                                    this.resume_issue(resume_key.clone(), cx)
                                 })),
                         ),
                 );
@@ -273,11 +279,7 @@ impl OopsHelper {
                 let confirm = self
                     .publish_confirm
                     .as_ref()
-                    .filter(|confirm| {
-                        !confirm.batch
-                            && confirm.repo == key.0
-                            && confirm.numbers.contains(&issue_number)
-                    })
+                    .filter(|confirm| !confirm.batch && confirm.keys.contains(&key))
                     .map(|confirm| confirm.action);
                 let published = entry.comment_url.is_some();
 
@@ -301,7 +303,7 @@ impl OopsHelper {
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .child(format!(
                                     "发布到 {}",
-                                    Platform::from_repo(&self.repo).label()
+                                    Platform::from_repo(repo).label()
                                 )),
                         )
                         .when(published, |element| {
@@ -368,8 +370,8 @@ impl OopsHelper {
                     }
 
                     if !entry.publishing {
-                        let publish_number = issue_number.clone();
-                        let publish_close_number = issue_number.clone();
+                        let publish_key = key.clone();
+                        let publish_close_key = key.clone();
                         let publish_button = div()
                             .id(format!("publish-button-{issue_number}"))
                             .px(px(10.))
@@ -383,7 +385,7 @@ impl OopsHelper {
                             .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                             .child("发布")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.begin_publish(publish_number.clone(), false, cx)
+                                this.begin_publish(publish_key.clone(), false, cx)
                             }));
                         let publish_close_button = div()
                             .id(format!("publish-close-button-{issue_number}"))
@@ -400,7 +402,7 @@ impl OopsHelper {
                             .hover(|style| style.bg(rgb(theme::HOVER)))
                             .child("发布并关闭 Issue")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.begin_publish(publish_close_number.clone(), true, cx)
+                                this.begin_publish(publish_close_key.clone(), true, cx)
                             }));
                         card = card.child(
                             div()
@@ -534,7 +536,7 @@ impl OopsHelper {
                                 .child(format!("Issue 已关闭 · {closed_at}")),
                         );
                     } else if !entry.publishing {
-                        let close_number = issue_number.clone();
+                        let close_key = key.clone();
                         card = card.child(
                             div()
                                 .id(format!("close-issue-button-{issue_number}"))
@@ -551,7 +553,7 @@ impl OopsHelper {
                                 .hover(|style| style.bg(rgb(theme::HOVER)))
                                 .child("关闭 Issue")
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.begin_close_issue(close_number.clone(), cx)
+                                    this.begin_close_issue(close_key.clone(), cx)
                                 })),
                         );
                     }
@@ -638,7 +640,14 @@ impl OopsHelper {
                         .child(error.clone()),
                 );
             }
-            let repo_dir_text = self.repo_dir_input.read(cx).content().trim().to_string();
+            let repo_dir_text = if self.repo_dir_target.as_deref() == Some(repo) {
+                self.repo_dir_input.read(cx).content().trim().to_string()
+            } else {
+                self.repo_dirs
+                    .get(repo)
+                    .map(|dir| dir.trim().to_string())
+                    .unwrap_or_default()
+            };
             let hint = if repo_dir_text.is_empty() {
                 "尚未配置本地仓库。请在左侧栏或设置 → 仓库中填写 Git 仓库根目录，再点击右上角「交给 omp 修复」。"
                     .to_string()
@@ -660,7 +669,12 @@ impl OopsHelper {
         card
     }
 
-    pub(super) fn render_detail(&self, issue: &Issue, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_detail(
+        &self,
+        repo: &str,
+        issue: &Issue,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let author = issue
             .user
             .as_ref()
@@ -675,6 +689,17 @@ impl OopsHelper {
             .gap(px(10.))
             .text_size(px(12.))
             .text_color(rgb(theme::TEXT_MUTED))
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme::SELECTION))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::ACCENT))
+                    .child(format!("{} · {}", Platform::from_repo(repo).label(), repo)),
+            )
             .child(state_badge(&issue.state))
             .child(
                 div()
@@ -767,7 +792,7 @@ impl OopsHelper {
                     )
                     .child(meta_row)
                     .when(!issue.labels.is_empty(), |element| element.child(labels_row))
-                    .child(self.render_run_card(issue, cx))
+                    .child(self.render_run_card(repo, issue, cx))
                     .child(div().h(px(1.)).w_full().bg(rgb(theme::BORDER)).my(px(2.)))
                     .child(body_card)
                             .child(

@@ -179,10 +179,13 @@ pub(super) fn set_repo_dir(repo_dirs: &mut HashMap<String, String>, repo: &str, 
 }
 
 impl OopsHelper {
-    /// Copy the local repo path input into the per-repo map for the active repo.
+    /// Copy the local repo path input into the per-repo map for its target repo.
     pub(super) fn remember_repo_dir(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo_dir_target.clone() else {
+            return;
+        };
         let dir = self.repo_dir_input.read(cx).content().trim().to_string();
-        set_repo_dir(&mut self.repo_dirs, &self.repo, &dir);
+        set_repo_dir(&mut self.repo_dirs, &repo, &dir);
     }
 
     pub(super) fn save_config(&mut self, cx: &mut Context<Self>) {
@@ -190,9 +193,14 @@ impl OopsHelper {
         let Some(path) = config_path() else {
             return;
         };
-        let local_repo_dir = self.repo_dirs.get(&self.repo).cloned().unwrap_or_default();
+        let primary_repo = self.repos.first().cloned().unwrap_or_default();
+        let local_repo_dir = self
+            .repo_dirs
+            .get(&primary_repo)
+            .cloned()
+            .unwrap_or_default();
         let config = SavedConfig {
-            repo: Some(self.repo.clone()),
+            repo: Some(primary_repo),
             repos: Some(self.repos.clone()),
             state: Some(self.state_filter.query().to_string()),
             local_repo_dir: (!local_repo_dir.is_empty()).then_some(local_repo_dir),
@@ -276,13 +284,14 @@ impl OopsHelper {
         }
     }
 
+    /// Keep issues with active/paused runs visible in their repo's cache even
+    /// when a fetch no longer returns them.
     pub(super) fn merge_persisted_issues(&mut self) {
-        let repo = self.repo.clone();
-        let persisted: Vec<Issue> = self
+        let additions: Vec<(String, Issue)> = self
             .runs
             .iter()
-            .filter(|((run_repo, _), entry)| {
-                run_repo == &repo
+            .filter(|((repo, _), entry)| {
+                self.repos.contains(repo)
                     && matches!(
                         entry.status,
                         RunStatus::Paused
@@ -291,24 +300,17 @@ impl OopsHelper {
                             | RunStatus::Running
                     )
             })
-            .map(|(_, entry)| entry.issue.clone())
+            .map(|((repo, _), entry)| (repo.clone(), entry.issue.clone()))
             .collect();
-        for issue in persisted {
-            if !self.issues.iter().any(|existing| existing.number == issue.number) {
-                self.issues.push(issue);
+        for (repo, issue) in additions {
+            let poll = self.repo_polls.entry(repo).or_default();
+            if !poll
+                .issues
+                .iter()
+                .any(|existing| existing.number == issue.number)
+            {
+                poll.issues.push(issue);
             }
         }
-        let repo = self.repo.clone();
-        self.issues.sort_by_key(|issue| {
-            match self
-                .runs
-                .get(&(repo.clone(), issue.number.clone()))
-                .map(|entry| entry.status)
-            {
-                Some(RunStatus::Paused) => 0,
-                Some(RunStatus::Stopped | RunStatus::Queued | RunStatus::Running) => 1,
-                _ => 2,
-            }
-        });
     }
 }

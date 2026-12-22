@@ -60,13 +60,6 @@ impl Platform {
             .unwrap_or_else(|| self.default_api_base().to_string())
     }
 
-    pub fn api_label(self) -> &'static str {
-        match self {
-            Self::GitHub => "GitHub REST API v3",
-            Self::GitLab => "GitLab REST API v4",
-            Self::Gitee => "Gitee OpenAPI v5",
-        }
-    }
 
     pub fn token_env(self) -> &'static str {
         match self {

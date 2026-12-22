@@ -316,8 +316,7 @@ impl RunEntry {
     }
 }
 
-/// Per-repository polling state. Non-active repos keep their latest polled
-/// issues here; the active repo's issues live in `OopsHelper::issues`.
+/// Per-repository issue cache and polling state for the unified multi-repo list.
 #[derive(Default)]
 struct RepoPoll {
     issues: Vec<Issue>,
@@ -325,6 +324,10 @@ struct RepoPoll {
     failures: u32,
     error: Option<String>,
     generation: u64,
+    loading: bool,
+    loading_more: bool,
+    has_more: bool,
+    page: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -335,9 +338,8 @@ enum PublishAction {
 
 #[derive(Clone)]
 struct PublishConfirm {
-    repo: String,
-    /// Issue numbers covered by this confirmation (one for inline confirms, many for batch).
-    numbers: Vec<IssueNumber>,
+    /// `(repo, issue number)` pairs covered by this confirmation.
+    keys: Vec<(String, IssueNumber)>,
     action: PublishAction,
     /// Batch confirms render as a modal overlay; single ones inline in the run card.
     batch: bool,
@@ -392,24 +394,20 @@ pub struct OopsHelper {
     last_persist: Option<Instant>,
     dispatch_error: Option<String>,
     publish_confirm: Option<PublishConfirm>,
-    /// Issue numbers ticked in the sidebar for batch publish / close (current repo).
-    batch_selected: HashSet<IssueNumber>,
+    /// `(repo, issue number)` keys ticked in the sidebar for batch publish / close.
+    batch_selected: HashSet<(String, IssueNumber)>,
     runs: HashMap<(String, IssueNumber), RunEntry>,
     queue: VecDeque<(String, IssueNumber)>,
     active_run: Option<(String, IssueNumber)>,
 
     state_filter: StateFilter,
-    repo: String,
     repos: Vec<String>,
     repo_dirs: HashMap<String, String>,
-    issues: Vec<Issue>,
-    selected_id: Option<u64>,
+    /// Repo currently bound to the sidebar local-path input.
+    repo_dir_target: Option<String>,
+    selected: Option<(String, IssueNumber)>,
 
-    loading: bool,
-    loading_more: bool,
     error: Option<String>,
-    has_more: bool,
-    page: u32,
     last_loaded: Option<String>,
 
     list_scroll: ScrollHandle,
@@ -431,7 +429,11 @@ impl OopsHelper {
         let repos = normalize_repo_list(saved_repos, &repo);
         let repo_dirs =
             normalize_repo_dirs(saved.repo_dirs.clone(), saved.local_repo_dir.as_deref(), &repo);
-        let local_repo_dir = repo_dirs.get(&repo).cloned().unwrap_or_default();
+        let initial_dir_repo = repos.first().cloned().unwrap_or_else(|| repo.clone());
+        let local_repo_dir = repo_dirs
+            .get(&initial_dir_repo)
+            .cloned()
+            .unwrap_or_default();
         let state_filter = match saved.state.as_deref() {
             Some("closed") => StateFilter::Closed,
             Some("all") => StateFilter::All,
@@ -464,8 +466,8 @@ impl OopsHelper {
 
         let repo_input = cx.new(|cx| {
             TextInput::new(
-                "owner/repo 或 GitHub / GitLab / Gitee 仓库 URL",
-                repo.clone(),
+                "owner/repo 或仓库 URL，添加到统一列表",
+                "",
                 cx,
             )
         });
@@ -585,16 +587,11 @@ impl OopsHelper {
             queue: VecDeque::new(),
             active_run: None,
             state_filter,
-            repo,
             repos,
             repo_dirs,
-            issues: Vec::new(),
-            selected_id: None,
-            loading: false,
-            loading_more: false,
+            repo_dir_target: Some(initial_dir_repo),
+            selected: None,
             error: None,
-            has_more: false,
-            page: 1,
             last_loaded: None,
             list_scroll: ScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
@@ -605,6 +602,7 @@ impl OopsHelper {
             async {}
         })
         .detach();
+        this.merge_persisted_issues();
         this.refresh(cx);
         if this.auto_resume {
             this.queue_paused_runs(cx);
@@ -618,9 +616,147 @@ impl OopsHelper {
         self.window_handle = Some(handle);
     }
 
-    pub(super) fn selected_issue(&self) -> Option<&Issue> {
-        let id = self.selected_id?;
-        self.issues.iter().find(|issue| issue.id == id)
+    pub(super) fn is_selected(&self, repo: &str, number: &IssueNumber) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|(selected_repo, selected_number)| {
+                selected_repo == repo && selected_number == number
+            })
+    }
+
+    pub(super) fn total_issue_count(&self) -> usize {
+        self.repos
+            .iter()
+            .filter_map(|repo| self.repo_polls.get(repo))
+            .map(|poll| poll.issues.len())
+            .sum()
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.repos.iter().any(|repo| {
+            self.repo_polls
+                .get(repo)
+                .is_some_and(|poll| poll.loading)
+        })
+    }
+
+    pub(super) fn is_loading_more(&self) -> bool {
+        self.repos.iter().any(|repo| {
+            self.repo_polls
+                .get(repo)
+                .is_some_and(|poll| poll.loading_more)
+        })
+    }
+
+    pub(super) fn any_has_more(&self) -> bool {
+        self.repos.iter().any(|repo| {
+            self.repo_polls
+                .get(repo)
+                .is_some_and(|poll| poll.has_more)
+        })
+    }
+
+    fn run_priority(&self, repo: &str, number: &IssueNumber) -> u8 {
+        match self
+            .runs
+            .get(&(repo.to_string(), number.clone()))
+            .map(|entry| entry.status)
+        {
+            Some(RunStatus::Paused) => 0,
+            Some(RunStatus::Stopped | RunStatus::Queued | RunStatus::Running) => 1,
+            _ => 2,
+        }
+    }
+
+    /// All loaded issues across configured repos: paused/active runs first,
+    /// then newest `updated_at` first.
+    pub(super) fn all_issues(&self) -> Vec<(&str, &Issue)> {
+        let mut items: Vec<(&str, &Issue)> = Vec::new();
+        for repo in &self.repos {
+            if let Some(poll) = self.repo_polls.get(repo) {
+                for issue in &poll.issues {
+                    items.push((repo.as_str(), issue));
+                }
+            }
+        }
+        items.sort_by(|(repo_a, issue_a), (repo_b, issue_b)| {
+            let priority_a = self.run_priority(repo_a, &issue_a.number);
+            let priority_b = self.run_priority(repo_b, &issue_b.number);
+            priority_a
+                .cmp(&priority_b)
+                .then_with(|| issue_b.updated_at.cmp(&issue_a.updated_at))
+        });
+        items
+    }
+
+    pub(super) fn selected_issue(&self) -> Option<(&str, &Issue)> {
+        let (repo, number) = self.selected.as_ref()?;
+        let issue = self
+            .repo_polls
+            .get(repo)
+            .and_then(|poll| poll.issues.iter().find(|issue| &issue.number == number))
+            .or_else(|| {
+                self.runs
+                    .get(&(repo.clone(), number.clone()))
+                    .map(|entry| &entry.issue)
+            });
+        issue.map(|issue| (repo.as_str(), issue))
+    }
+
+    pub(super) fn selected_repo(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(repo, _)| repo.as_str())
+    }
+
+    /// Keep the current selection if it still exists; otherwise select the
+    /// first issue of the unified list.
+    pub(super) fn ensure_selection(&mut self) {
+        if let Some((repo, number)) = &self.selected {
+            let exists = self
+                .repo_polls
+                .get(repo)
+                .is_some_and(|poll| poll.issues.iter().any(|issue| &issue.number == number));
+            if exists {
+                return;
+            }
+        }
+        self.selected = self
+            .all_issues()
+            .first()
+            .map(|(repo, issue)| (repo.to_string(), issue.number.clone()));
+    }
+
+    /// Point the sidebar local-path input at the selected issue's repo (or the
+    /// first configured repo), saving edits for the previous target first.
+    pub(super) fn sync_repo_dir_input(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .selected_repo()
+            .map(str::to_string)
+            .or_else(|| self.repos.first().cloned());
+        if next == self.repo_dir_target {
+            return;
+        }
+        self.remember_repo_dir(cx);
+        self.repo_dir_target = next.clone();
+        let dir = next
+            .as_deref()
+            .and_then(|repo| self.repo_dirs.get(repo))
+            .cloned()
+            .unwrap_or_default();
+        if self.repo_dir_input.read(cx).content() != dir {
+            self.repo_dir_input
+                .update(cx, |input, cx| input.set_content(dir, cx));
+        }
+    }
+
+    /// Validate and return the local clone directory for `repo`.
+    pub(super) fn repo_dir_for(
+        &mut self,
+        repo: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
+        self.remember_repo_dir(cx);
+        let raw = self.repo_dirs.get(repo).cloned().unwrap_or_default();
+        validate_local_repo(&raw).map_err(|message| format!("{repo}：{message}"))
     }
 
     pub(super) fn token_for_platform(&self, platform: Platform) -> Option<String> {
@@ -635,81 +771,69 @@ impl OopsHelper {
         self.token_for_platform(Platform::from_repo(repo))
     }
 
+    /// Refresh every configured repo; a non-empty repo input first adds that
+    /// repo to the unified list.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
+        if self.is_loading() {
             return;
         }
 
-        let raw_repo = self.repo_input.read(cx).content().to_string();
-        let Some(repo) = forge::normalize_repo(&raw_repo) else {
-            self.error = Some(
-                "请输入合法仓库，例如 owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo"
-                    .to_string(),
-            );
-            cx.notify();
-            return;
-        };
-        if raw_repo.trim() != repo {
-            self.repo_input
-                .update(cx, |input, cx| input.set_content(repo.clone(), cx));
-        }
-
-        let state = self.state_filter.query().to_string();
-        let platform = Platform::from_repo(&repo);
-        let token = self.current_token_for(&repo);
-        let etag_key = (repo.clone(), state.clone());
-
-        if repo != self.repo {
-            // Persist the previous repo's local directory and issues before swapping.
-            self.remember_repo_dir(cx);
-            if !self.issues.is_empty() {
-                self.repo_polls
-                    .entry(self.repo.clone())
-                    .or_default()
-                    .issues = std::mem::take(&mut self.issues);
+        let raw_repo = self.repo_input.read(cx).content().trim().to_string();
+        if !raw_repo.is_empty() {
+            let Some(repo) = forge::normalize_repo(&raw_repo) else {
+                self.error = Some(
+                    "请输入合法仓库，例如 owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo"
+                        .to_string(),
+                );
+                cx.notify();
+                return;
+            };
+            if !self.repos.contains(&repo) {
+                self.repos.push(repo);
             }
-            let next_dir = self.repo_dirs.get(&repo).cloned().unwrap_or_default();
-            self.repo_dir_input
-                .update(cx, |input, cx| input.set_content(next_dir, cx));
-            self.batch_selected.clear();
+            self.repo_input
+                .update(cx, |input, cx| input.set_content("", cx));
         }
-        if !self.repos.contains(&repo) {
-            self.repos.push(repo.clone());
-        }
-        self.repo = repo.clone();
-        self.save_config(cx);
-        self.issues.clear();
-        self.selected_id = None;
-        // Show a previously polled repo's cached issues while the fresh page loads.
-        let cached = self
-            .repo_polls
-            .get_mut(&repo)
-            .map(|poll| std::mem::take(&mut poll.issues))
-            .unwrap_or_default();
-        if !cached.is_empty() {
-            self.issues = cached;
-            self.issues
-                .retain(|issue| poll::issue_matches_state(issue, &state));
-            self.selected_id = self.issues.first().map(|issue| issue.id);
-        }
+
         self.error = None;
         self.dispatch_error = None;
         self.publish_confirm = None;
-        self.loading = true;
-        self.loading_more = false;
-        self.has_more = false;
-        self.page = 1;
-        self.poll_etags.remove(&etag_key);
-        let poll = self.repo_polls.entry(repo.clone()).or_default();
-        poll.generation = poll.generation.wrapping_add(1);
-        poll.failures = 0;
-        poll.error = None;
-        poll.last_attempt = Some(Instant::now());
+        self.selected = None;
+        self.save_config(cx);
         self.list_scroll.set_offset(point(px(0.), px(0.)));
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
+
+        for repo in self.repos.clone() {
+            self.refresh_repo(repo, cx);
+        }
+        self.sync_repo_dir_input(cx);
         cx.notify();
+    }
+
+    /// Reload page 1 of a single repo with the active state filter.
+    pub(super) fn refresh_repo(&mut self, repo: String, cx: &mut Context<Self>) {
+        let state = self.state_filter.query().to_string();
+        let platform = Platform::from_repo(&repo);
+        let token = self.current_token_for(&repo);
+        self.poll_etags.remove(&(repo.clone(), state.clone()));
+        let generation = {
+            let poll = self.repo_polls.entry(repo.clone()).or_default();
+            poll.generation = poll.generation.wrapping_add(1);
+            poll.failures = 0;
+            poll.error = None;
+            poll.last_attempt = Some(Instant::now());
+            poll.loading = true;
+            poll.loading_more = false;
+            poll.has_more = false;
+            poll.page = 1;
+            poll.issues.clear();
+            poll.generation
+        };
+        self.merge_persisted_issues();
+        self.ensure_selection();
 
         let repo_for_task = repo.clone();
+        let state_for_task = state.clone();
         cx.spawn(async move |this, cx| {
             let (result, refreshed) = cx
                 .background_spawn(async move {
@@ -720,7 +844,7 @@ impl OopsHelper {
                         |token| {
                             forge::fetch_issues(
                                 &repo_for_task,
-                                &state,
+                                &state_for_task,
                                 1,
                                 PAGE_SIZE,
                                 token,
@@ -734,39 +858,47 @@ impl OopsHelper {
                 .await;
 
             let _ = this.update(cx, |this, cx| {
-                this.loading = false;
                 if let Some(token) = refreshed {
                     this.auto_tokens.insert(platform, token);
+                }
+                let current_generation = this.repo_polls.get(&repo).map(|poll| poll.generation);
+                if current_generation != Some(generation) || !this.repos.contains(&repo) {
+                    return;
+                }
+                if let Some(poll) = this.repo_polls.get_mut(&repo) {
+                    poll.loading = false;
+                }
+                if this.state_filter.query() != state {
+                    cx.notify();
+                    return;
                 }
                 match result {
                     Ok(data) => {
                         if let Some(etag) = data.etag.clone() {
-                            this.poll_etags.insert(etag_key, etag);
+                            this.poll_etags.insert((repo.clone(), state.clone()), etag);
                         }
-                        this.has_more = data.has_more;
-                        this.page = 1;
-                        this.issues = data.issues;
-                        this.error = None;
+                        if let Some(poll) = this.repo_polls.get_mut(&repo) {
+                            poll.has_more = data.has_more;
+                            poll.page = 1;
+                            poll.issues = data.issues;
+                            poll.error = None;
+                            poll.failures = 0;
+                        }
                         this.merge_persisted_issues();
-                        if !this
-                            .issues
-                            .iter()
-                            .any(|issue| Some(issue.id) == this.selected_id)
-                        {
-                            this.selected_id = this.issues.first().map(|issue| issue.id);
-                        }
+                        this.ensure_selection();
                         this.last_loaded = Some(now_hms());
                         this.save_config(cx);
                         this.auto_dispatch_pending(cx);
                     }
                     Err(err) => {
-                        this.error = Some(err);
-                        this.merge_persisted_issues();
-                        if this.selected_id.is_none() {
-                            this.selected_id = this.issues.first().map(|issue| issue.id);
+                        if let Some(poll) = this.repo_polls.get_mut(&repo) {
+                            poll.error = Some(err);
                         }
+                        this.merge_persisted_issues();
+                        this.ensure_selection();
                     }
                 }
+                this.sync_repo_dir_input(cx);
                 cx.notify();
             });
         })
@@ -774,69 +906,101 @@ impl OopsHelper {
     }
 
     fn load_more(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.loading_more || !self.has_more || self.repo.is_empty() {
+        if self.is_loading() || self.is_loading_more() {
             return;
         }
-        let Some(repo) = forge::normalize_repo(&self.repo) else {
-            return;
-        };
         let state = self.state_filter.query().to_string();
-        let platform = Platform::from_repo(&repo);
-        let token = self.current_token_for(&repo);
-        let next_page = self.page + 1;
-
-        self.loading_more = true;
-        self.error = None;
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let (result, refreshed) = cx
-                .background_spawn(async move {
-                    token::with_token_refresh(
-                        platform,
-                        token,
-                        token::cli_token,
-                        |token| {
-                            forge::fetch_issues(
-                                &repo,
-                                &state,
-                                next_page,
-                                PAGE_SIZE,
-                                token,
-                                None,
-                                None,
-                            )
-                        },
-                        |err| err.as_str(),
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |this, cx| {
-                this.loading_more = false;
-                if let Some(token) = refreshed {
-                    this.auto_tokens.insert(platform, token);
+        let targets: Vec<(String, u32, Option<String>, Platform)> = self
+            .repos
+            .iter()
+            .filter_map(|repo| {
+                let poll = self.repo_polls.get(repo)?;
+                if !poll.has_more || poll.loading_more || poll.loading {
+                    return None;
                 }
-                match result {
-                    Ok(data) => {
-                        this.has_more = data.has_more;
-                        this.page = next_page;
-                        for issue in data.issues {
-                            if !this.issues.iter().any(|existing| existing.id == issue.id) {
-                                this.issues.push(issue);
+                Some((
+                    repo.clone(),
+                    poll.page + 1,
+                    self.current_token_for(repo),
+                    Platform::from_repo(repo),
+                ))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.error = None;
+        for (repo, next_page, token, platform) in targets {
+            let Some(poll) = self.repo_polls.get_mut(&repo) else {
+                continue;
+            };
+            poll.loading_more = true;
+            let state_for_task = state.clone();
+            let state_check = state.clone();
+            let repo_for_task = repo.clone();
+            cx.spawn(async move |this, cx| {
+                let (result, refreshed) = cx
+                    .background_spawn(async move {
+                        token::with_token_refresh(
+                            platform,
+                            token,
+                            token::cli_token,
+                            |token| {
+                                forge::fetch_issues(
+                                    &repo_for_task,
+                                    &state_for_task,
+                                    next_page,
+                                    PAGE_SIZE,
+                                    token,
+                                    None,
+                                    None,
+                                )
+                            },
+                            |err| err.as_str(),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(token) = refreshed {
+                        this.auto_tokens.insert(platform, token);
+                    }
+                    if this.state_filter.query() != state_check || !this.repos.contains(&repo) {
+                        if let Some(poll) = this.repo_polls.get_mut(&repo) {
+                            poll.loading_more = false;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    if let Some(poll) = this.repo_polls.get_mut(&repo) {
+                        poll.loading_more = false;
+                        match result {
+                            Ok(data) => {
+                                poll.has_more = data.has_more;
+                                poll.page = next_page;
+                                for issue in data.issues {
+                                    if !poll.issues.iter().any(|existing| existing.id == issue.id)
+                                    {
+                                        poll.issues.push(issue);
+                                    }
+                                }
+                                poll.error = None;
+                            }
+                            Err(err) => {
+                                poll.error = Some(err);
                             }
                         }
-                        this.last_loaded = Some(now_hms());
-                        this.auto_dispatch_pending(cx);
                     }
-                    Err(err) => {
-                        this.error = Some(err);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    this.merge_persisted_issues();
+                    this.ensure_selection();
+                    this.last_loaded = Some(now_hms());
+                    this.auto_dispatch_pending(cx);
+                    this.sync_repo_dir_input(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn set_state_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
@@ -848,34 +1012,27 @@ impl OopsHelper {
         self.refresh(cx);
     }
 
-    fn select_issue(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.selected_id = Some(id);
+    fn select_issue(&mut self, repo: String, number: IssueNumber, cx: &mut Context<Self>) {
+        self.selected = Some((repo, number));
         self.dispatch_error = None;
         self.publish_confirm = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        self.sync_repo_dir_input(cx);
         cx.notify();
     }
 
-    fn current_repo_dir(&self, cx: &mut Context<Self>) -> Result<PathBuf, String> {
-        let raw = self.repo_dir_input.read(cx).content().to_string();
-        validate_local_repo(&raw)
-    }
-
-    /// Switch the active repository from the configured list and reload its issues.
-    pub(super) fn switch_repo(&mut self, repo: String, cx: &mut Context<Self>) {
-        if repo == self.repo && !self.loading {
-            return;
-        }
-        self.repo_input
-            .update(cx, |input, cx| input.set_content(repo, cx));
-        self.refresh(cx);
-    }
-
-    pub(super) fn visible_issues<'a>(&'a self, cx: &mut Context<Self>) -> Vec<&'a Issue> {
+    pub(super) fn visible_issues<'a>(
+        &'a self,
+        cx: &mut Context<Self>,
+    ) -> Vec<(&'a str, &'a Issue)> {
         let query = self.filter_input.read(cx).content().trim().to_lowercase();
-        self.issues
-            .iter()
-            .filter(|issue| issue_matches(issue, &query))
+        self.all_issues()
+            .into_iter()
+            .filter(|(repo, issue)| {
+                query.is_empty()
+                    || issue_matches(issue, &query)
+                    || repo.to_lowercase().contains(&query)
+            })
             .collect()
     }
 }

@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Div, FontWeight, bounce, div, ease_in_out, prelude::*, px, rgb, rgba,
+    Animation, AnimationExt, Div, FontWeight, SharedString, bounce, div, ease_in_out, prelude::*,
+    px, rgb, rgba,
 };
 
 use crate::forge::Issue;
@@ -110,12 +111,12 @@ pub(super) fn issue_matches(issue: &Issue, query: &str) -> bool {
         .any(|label| label.name.to_lowercase().contains(query))
 }
 
-pub(super) fn field_label(text: &'static str) -> Div {
+pub(super) fn field_label(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::TEXT_MUTED))
-        .child(text)
+        .child(text.into())
 }
 
 pub(super) fn state_dot(state: &str) -> Div {

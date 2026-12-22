@@ -54,13 +54,15 @@ impl OopsHelper {
                 div()
                     .text_size(px(13.))
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("正在拉取 issues…"),
+                    .child(format!("正在拉取 {} 个仓库的 issues…", self.repos.len())),
             )
             .child(
                 div()
+                    .max_w(px(620.))
+                    .text_center()
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child(self.repo.clone()),
+                    .child(self.repos.join(" · ")),
             )
     }
 
@@ -107,16 +109,23 @@ impl OopsHelper {
     }
 
     fn render_status_bar(&self, visible_count: usize) -> Div {
-        let left = if self.loading {
-            "正在拉取…".to_string()
-        } else if self.loading_more {
-            format!("{} · 正在加载更多…", self.repo)
+        let total = self.total_issue_count();
+        let loading = self.is_loading();
+        let loading_more = self.is_loading_more();
+        let left = if loading && total == 0 {
+            format!("正在拉取 {} 个仓库…", self.repos.len())
+        } else if loading_more {
+            format!(
+                "{} 个仓库 · {} 条已加载 · 正在加载更多…",
+                self.repos.len(),
+                total
+            )
         } else {
             format!(
-                "{} · {} 条可见 / {} 条已加载",
-                self.repo,
+                "{} 个仓库 · {} 条可见 / {} 条已加载",
+                self.repos.len(),
                 visible_count,
-                self.issues.len()
+                total
             )
         };
 
@@ -135,9 +144,7 @@ impl OopsHelper {
         } else {
             let mut parts = Vec::new();
             if let Some((repo, number)) = &self.active_run {
-                if repo == &self.repo {
-                    parts.push(format!("omp RPC 修复中 #{number}"));
-                }
+                parts.push(format!("omp RPC 修复中 {repo}#{number}"));
             }
             if self.auto_dispatch {
                 parts.push("自动派发 ON".to_string());
@@ -190,26 +197,25 @@ impl OopsHelper {
     pub(super) fn render_main(&self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected_issue();
         let visible_count = self.visible_issues(cx).len();
+        let total = self.total_issue_count();
+        let error_message = self
+            .error
+            .clone()
+            .or_else(|| self.poll_error_summary().map(str::to_string));
 
-        let content: Div = if let Some(error) = self.error.as_deref() {
-            if self.issues.is_empty() {
+        let content: Div = if total == 0 {
+            if let Some(error) = error_message.as_deref() {
                 self.render_error(error, cx)
-            } else if let Some(issue) = selected {
-                self.render_detail(issue, cx)
-            } else {
-                self.render_empty("选择一个 Issue", "从左侧列表选择 issue，查看正文、标签与时间信息。")
-            }
-        } else if self.issues.is_empty() {
-            if self.loading {
+            } else if self.is_loading() {
                 self.render_loading()
             } else {
                 self.render_empty(
                     "没有可显示的 Issue",
-                    "该仓库当前没有 issue（PR 已过滤）；可切换 Closed / All 或点击刷新。",
+                    "已配置的仓库当前没有 issue（PR 已过滤）；可在设置 → 仓库中添加仓库，或切换 Closed / All / 点击刷新。",
                 )
             }
-        } else if let Some(issue) = selected {
-            self.render_detail(issue, cx)
+        } else if let Some((repo, issue)) = selected {
+            self.render_detail(repo, issue, cx)
         } else {
             self.render_empty("选择一个 Issue", "从左侧列表选择 issue，查看正文、标签与时间信息。")
         };

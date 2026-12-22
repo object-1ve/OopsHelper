@@ -2,6 +2,7 @@
 //! release, push, reply to every issue and optionally close them. All GitHub
 //! writes and git pushes happen only after an explicit user confirmation.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
@@ -31,14 +32,11 @@ impl OopsHelper {
     }
 
     fn publish_token_missing(&mut self, keys: &[(String, IssueNumber)]) {
-        let platform = keys
-            .first()
-            .map(|(repo, _)| Platform::from_repo(repo))
-            .unwrap_or(Platform::GitHub);
-        let message = token::token_required_message(platform, "操作");
         for key in keys {
+            let platform = Platform::from_repo(&key.0);
+            let message = token::token_required_message(platform, "操作");
             if let Some(entry) = self.runs.get_mut(key) {
-                entry.publish_error = Some(message.clone());
+                entry.publish_error = Some(message);
             }
         }
     }
@@ -50,61 +48,70 @@ impl OopsHelper {
             || token::supports_cli(Platform::from_repo(repo))
     }
 
-    pub(super) fn begin_publish(&mut self, number: IssueNumber, close: bool, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number.clone());
+    pub(super) fn begin_publish(
+        &mut self,
+        key: (String, IssueNumber),
+        close: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.runs.get(&key) else {
             return;
         };
         if !Self::run_publishable(entry) {
             return;
         }
-        if !self.has_token_or_cli(&self.repo) {
+        if !self.has_token_or_cli(&key.0) {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: self.repo.clone(),
-            numbers: vec![number],
+            keys: vec![key],
             action: PublishAction::Publish { close },
             batch: false,
         });
         cx.notify();
     }
 
-    pub(super) fn begin_close_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number.clone());
+    pub(super) fn begin_close_issue(
+        &mut self,
+        key: (String, IssueNumber),
+        cx: &mut Context<Self>,
+    ) {
         let Some(entry) = self.runs.get(&key) else {
             return;
         };
         if entry.publishing || entry.closed_at.is_some() {
             return;
         }
-        if !self.has_token_or_cli(&self.repo) {
+        if !self.has_token_or_cli(&key.0) {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: self.repo.clone(),
-            numbers: vec![number],
+            keys: vec![key],
             action: PublishAction::CloseOnly,
             batch: false,
         });
         cx.notify();
     }
 
-    /// Batch selection: tick / untick an issue in the sidebar.
-    pub(super) fn toggle_batch_select(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
-        if !self.batch_selected.insert(number.clone()) {
-            self.batch_selected.remove(&number);
+    /// Batch selection: tick / untick an issue in the unified sidebar list.
+    pub(super) fn toggle_batch_select(
+        &mut self,
+        key: (String, IssueNumber),
+        cx: &mut Context<Self>,
+    ) {
+        if !self.batch_selected.insert(key.clone()) {
+            self.batch_selected.remove(&key);
         }
         cx.notify();
     }
 
     pub(super) fn select_all_publishable(&mut self, cx: &mut Context<Self>) {
-        for number in self.publishable_numbers_for_repo() {
-            self.batch_selected.insert(number);
+        for key in self.publishable_keys() {
+            self.batch_selected.insert(key);
         }
         cx.notify();
     }
@@ -114,77 +121,101 @@ impl OopsHelper {
         cx.notify();
     }
 
-    /// Publishable (done, unpublished) runs of the current repo, sorted.
-    pub(super) fn publishable_numbers_for_repo(&self) -> Vec<IssueNumber> {
+    /// Publishable (done, unpublished) runs of one repo, sorted.
+    pub(super) fn publishable_numbers_for_repo(&self, repo: &str) -> Vec<IssueNumber> {
         let mut numbers: Vec<IssueNumber> = self
             .runs
             .iter()
-            .filter(|((repo, _), entry)| repo == &self.repo && Self::run_publishable(entry))
+            .filter(|((run_repo, _), entry)| run_repo == repo && Self::run_publishable(entry))
             .map(|((_, number), _)| number.clone())
             .collect();
         numbers.sort();
         numbers
     }
 
-    /// Selected issues of the current repo that can be published now.
-    pub(super) fn batch_publishable_numbers(&self) -> Vec<IssueNumber> {
-        let mut numbers: Vec<IssueNumber> = self
-            .batch_selected
+    /// Publishable runs across all configured repos, sorted by repo then number.
+    pub(super) fn publishable_keys(&self) -> Vec<(String, IssueNumber)> {
+        let mut keys: Vec<(String, IssueNumber)> = self
+            .runs
             .iter()
-            .filter(|number| {
-                self.runs
-                    .get(&(self.repo.clone(), (*number).clone()))
-                    .is_some_and(Self::run_publishable)
-            })
-            .cloned()
+            .filter(|((repo, _), entry)| self.repos.contains(repo) && Self::run_publishable(entry))
+            .map(|(key, _)| key.clone())
             .collect();
-        numbers.sort();
-        numbers
+        keys.sort();
+        keys
     }
 
-    pub(super) fn issue_is_open(&self, number: &IssueNumber) -> bool {
-        if let Some(issue) = self.issues.iter().find(|issue| &issue.number == number) {
-            return issue.state == "open";
+    /// Selected issues across repos that can be published now.
+    pub(super) fn batch_publishable_keys(&self) -> Vec<(String, IssueNumber)> {
+        let mut keys: Vec<(String, IssueNumber)> = self
+            .batch_selected
+            .iter()
+            .filter(|key| self.runs.get(*key).is_some_and(Self::run_publishable))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    pub(super) fn issue_is_open(&self, repo: &str, number: &IssueNumber) -> bool {
+        if let Some(poll) = self.repo_polls.get(repo) {
+            if let Some(issue) = poll.issues.iter().find(|issue| &issue.number == number) {
+                return issue.state == "open";
+            }
         }
         self.runs
-            .get(&(self.repo.clone(), number.clone()))
+            .get(&(repo.to_string(), number.clone()))
             .is_some_and(|entry| entry.issue.state == "open")
     }
 
-    /// Selected open issues of the current repo that can be closed now.
-    pub(super) fn batch_closable_numbers(&self) -> Vec<IssueNumber> {
-        let mut numbers: Vec<IssueNumber> = self
+    /// Selected open issues across repos that can be closed now.
+    pub(super) fn batch_closable_keys(&self) -> Vec<(String, IssueNumber)> {
+        let mut keys: Vec<(String, IssueNumber)> = self
             .batch_selected
             .iter()
-            .filter(|number| {
+            .filter(|key| {
                 self.runs
-                    .get(&(self.repo.clone(), (*number).clone()))
+                    .get(*key)
                     .is_some_and(|entry| !entry.publishing && entry.closed_at.is_none())
-                    && self.issue_is_open(number)
+                    && self.issue_is_open(&key.0, &key.1)
             })
             .cloned()
             .collect();
-        numbers.sort();
-        numbers
+        keys.sort();
+        keys
+    }
+
+    fn split_keys_by_token(
+        &mut self,
+        keys: Vec<(String, IssueNumber)>,
+    ) -> Vec<(String, IssueNumber)> {
+        let mut allowed = Vec::new();
+        let mut missing = Vec::new();
+        for key in keys {
+            if self.has_token_or_cli(&key.0) {
+                allowed.push(key);
+            } else {
+                missing.push(key);
+            }
+        }
+        if !missing.is_empty() {
+            self.publish_token_missing(&missing);
+        }
+        allowed
     }
 
     pub(super) fn begin_batch_publish(&mut self, close: bool, cx: &mut Context<Self>) {
-        let numbers = self.batch_publishable_numbers();
-        if numbers.is_empty() {
+        let keys = self.batch_publishable_keys();
+        if keys.is_empty() {
             return;
         }
-        if !self.has_token_or_cli(&self.repo) {
-            let keys: Vec<(String, IssueNumber)> = numbers
-                .iter()
-                .map(|number| (self.repo.clone(), number.clone()))
-                .collect();
-            self.publish_token_missing(&keys);
+        let keys = self.split_keys_by_token(keys);
+        if keys.is_empty() {
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: self.repo.clone(),
-            numbers,
+            keys,
             action: PublishAction::Publish { close },
             batch: true,
         });
@@ -192,22 +223,17 @@ impl OopsHelper {
     }
 
     pub(super) fn begin_batch_close(&mut self, cx: &mut Context<Self>) {
-        let numbers = self.batch_closable_numbers();
-        if numbers.is_empty() {
+        let keys = self.batch_closable_keys();
+        if keys.is_empty() {
             return;
         }
-        if !self.has_token_or_cli(&self.repo) {
-            let keys: Vec<(String, IssueNumber)> = numbers
-                .iter()
-                .map(|number| (self.repo.clone(), number.clone()))
-                .collect();
-            self.publish_token_missing(&keys);
+        let keys = self.split_keys_by_token(keys);
+        if keys.is_empty() {
             cx.notify();
             return;
         }
         self.publish_confirm = Some(PublishConfirm {
-            repo: self.repo.clone(),
-            numbers,
+            keys,
             action: PublishAction::CloseOnly,
             batch: true,
         });
@@ -229,8 +255,7 @@ impl OopsHelper {
         else {
             return div();
         };
-        let repo = confirm.repo.clone();
-        let numbers = confirm.numbers.clone();
+        let keys = confirm.keys.clone();
         let action = confirm.action;
 
         let (title, description, confirm_label, confirm_bg, confirm_hover) = match action {
@@ -241,8 +266,8 @@ impl OopsHelper {
                     "确认批量发布"
                 },
                 format!(
-                    "将依次把 {} 个修复分支合并到主分支，推送并只创建一个 v* 标签（触发一次打包 Action），然后回复每个 issue（附带各自 commit hash 与同一个标签）{}。",
-                    numbers.len(),
+                    "将按仓库依次把 {} 个修复分支合并到各自主分支，推送并分别创建一个 v* 标签（每个仓库触发一次打包 Action），然后回复每个 issue（附带各自 commit hash 与标签）{}。",
+                    keys.len(),
                     if close { "，并关闭这些 issue" } else { "" }
                 ),
                 if close { "确认发布并关闭" } else { "确认发布" },
@@ -253,7 +278,7 @@ impl OopsHelper {
                 "确认批量关闭 Issue",
                 format!(
                     "将关闭以下 {} 个 issue（state_reason: completed）。",
-                    numbers.len()
+                    keys.len()
                 ),
                 "确认关闭",
                 theme::CLOSED,
@@ -262,15 +287,19 @@ impl OopsHelper {
         };
 
         let mut items = div().flex().flex_col().gap(px(4.));
-        for number in &numbers {
+        for (repo, number) in &keys {
             let title_text = self
                 .runs
                 .get(&(repo.clone(), number.clone()))
                 .map(|entry| entry.issue.title.clone())
                 .or_else(|| {
-                    self.issues
-                        .iter()
-                        .find(|issue| &issue.number == number)
+                    self.repo_polls
+                        .get(repo)
+                        .and_then(|poll| {
+                            poll.issues
+                                .iter()
+                                .find(|issue| &issue.number == number)
+                        })
                         .map(|issue| issue.title.clone())
                 })
                 .unwrap_or_default();
@@ -285,7 +314,7 @@ impl OopsHelper {
                         div()
                             .flex_none()
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!("#{number}")),
+                            .child(format!("{repo} #{number}")),
                     )
                     .child(div().min_w(px(0.)).truncate().child(title_text)),
             );
@@ -404,8 +433,10 @@ impl OopsHelper {
             }
         }
         if closed {
-            if let Some(issue) = self.issues.iter_mut().find(|issue| issue.number == key.1) {
-                issue.state = "closed".to_string();
+            if let Some(poll) = self.repo_polls.get_mut(&key.0) {
+                if let Some(issue) = poll.issues.iter_mut().find(|issue| issue.number == key.1) {
+                    issue.state = "closed".to_string();
+                }
             }
         }
     }
@@ -536,7 +567,8 @@ impl OopsHelper {
                             if let Some(entry) = this.runs.get_mut(&key) {
                                 entry.publish_error = None;
                             }
-                            this.batch_selected.remove(&item.number);
+                            this.batch_selected
+                                .remove(&(repo.clone(), item.number.clone()));
                         }
                         for number in &batch_numbers {
                             if let Some(entry) =
@@ -609,79 +641,81 @@ impl OopsHelper {
         let Some(confirm) = self.publish_confirm.take() else {
             return;
         };
-        let repo = confirm.repo.clone();
-        let numbers = confirm.numbers.clone();
-        let platform = Platform::from_repo(&repo);
-        let token = self.current_token_for(&repo);
 
         match confirm.action {
             PublishAction::CloseOnly => {
-                if token.is_none() && !token::supports_cli(platform) {
-                    let keys: Vec<(String, IssueNumber)> = numbers
-                        .iter()
-                        .map(|number| (repo.clone(), number.clone()))
-                        .collect();
-                    self.publish_token_missing(&keys);
+                let mut targets = Vec::new();
+                let mut missing = Vec::new();
+                for key in confirm.keys {
+                    let eligible = self
+                        .runs
+                        .get(&key)
+                        .is_some_and(|entry| !entry.publishing && entry.closed_at.is_none());
+                    if !eligible {
+                        continue;
+                    }
+                    if self.has_token_or_cli(&key.0) {
+                        targets.push(key);
+                    } else {
+                        missing.push(key);
+                    }
+                }
+                if !missing.is_empty() {
+                    self.publish_token_missing(&missing);
+                }
+                if targets.is_empty() {
                     cx.notify();
                     return;
                 }
-                let mut targets = Vec::new();
-                for number in &numbers {
-                    let key = (repo.clone(), number.clone());
-                    let Some(entry) = self.runs.get(&key) else {
-                        continue;
-                    };
-                    if entry.publishing || entry.closed_at.is_some() {
-                        continue;
-                    }
-                    targets.push(number.clone());
-                }
-                if targets.is_empty() {
-                    return;
-                }
-                for number in &targets {
-                    if let Some(entry) = self.runs.get_mut(&(repo.clone(), number.clone())) {
+                for key in &targets {
+                    if let Some(entry) = self.runs.get_mut(key) {
                         entry.publishing = true;
                         entry.publish_error = None;
                     }
                 }
                 self.persist_runs(true);
                 cx.notify();
-                let repo_bg = repo.clone();
+                let mut tokens: HashMap<Platform, Option<String>> = HashMap::new();
+                for platform in Platform::ALL {
+                    tokens.insert(platform, self.token_for_platform(platform));
+                }
                 cx.spawn(async move |this, cx| {
                     let (results, refreshed) = cx
                         .background_spawn(async move {
-                            let mut token = token;
-                            let mut refreshed = None;
+                            let mut tokens = tokens;
+                            let mut refreshed_by_platform: HashMap<Platform, String> =
+                                HashMap::new();
                             let mut results = Vec::new();
-                            for number in &targets {
+                            for key in &targets {
+                                let (repo, number) = (key.0.clone(), key.1.clone());
+                                let platform = Platform::from_repo(&repo);
+                                let token = tokens.get(&platform).cloned().flatten();
                                 let (result, fresh) = token::with_token_refresh(
                                     platform,
                                     token.clone(),
                                     token::cli_token,
                                     |token| match token {
                                         Some(token) => {
-                                            forge::close_issue(&repo_bg, number, token)
+                                            forge::close_issue(&repo, &number, token)
                                         }
                                         None => Err(token::missing_token_message(platform)),
                                     },
                                     |err| err.as_str(),
                                 );
-                                if fresh.is_some() {
-                                    token = fresh.clone();
-                                    refreshed = fresh;
+                                if let Some(fresh) = fresh {
+                                    tokens.insert(platform, Some(fresh.clone()));
+                                    refreshed_by_platform.insert(platform, fresh);
                                 }
-                                results.push((number.clone(), result));
+                                results.push((key.clone(), result));
                             }
-                            (results, refreshed)
+                            (results, refreshed_by_platform)
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
-                        if let Some(token) = refreshed {
+                        for (platform, token) in refreshed {
                             this.auto_tokens.insert(platform, token);
                         }
-                        for (number, result) in results {
-                            let key = (repo.clone(), number.clone());
+                        for (key, result) in results {
                             if let Some(entry) = this.runs.get_mut(&key) {
                                 entry.publishing = false;
                             }
@@ -694,7 +728,7 @@ impl OopsHelper {
                                             ..Default::default()
                                         },
                                     );
-                                    this.batch_selected.remove(&number);
+                                    this.batch_selected.remove(&key);
                                 }
                                 Err(err) => {
                                     if let Some(entry) = this.runs.get_mut(&key) {
@@ -710,7 +744,17 @@ impl OopsHelper {
                 .detach();
             }
             PublishAction::Publish { close } => {
-                self.start_publish_batch(repo, numbers, close, false, cx);
+                let mut by_repo: Vec<(String, Vec<IssueNumber>)> = Vec::new();
+                for (repo, number) in confirm.keys {
+                    if let Some((_, numbers)) = by_repo.iter_mut().find(|(r, _)| r == &repo) {
+                        numbers.push(number);
+                    } else {
+                        by_repo.push((repo, vec![number]));
+                    }
+                }
+                for (repo, numbers) in by_repo {
+                    self.start_publish_batch(repo, numbers, close, false, cx);
+                }
             }
         }
     }

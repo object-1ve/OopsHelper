@@ -167,7 +167,7 @@ impl OopsHelper {
     }
 
     /// Called from the one-second background tick. Starts an automatic batch
-    /// publish when enabled and a trigger condition is met.
+    /// publish for the first repo whose trigger condition is met.
     pub(super) fn check_auto_release(&mut self, cx: &mut Context<Self>) {
         if !self.auto_release || self.shutting_down || self.auto_release_in_flight {
             return;
@@ -180,45 +180,55 @@ impl OopsHelper {
                 return;
             }
         }
-        let numbers = self.publishable_numbers_for_repo();
-        if numbers.is_empty() {
+        let mut any_publishable = false;
+        let mut token_error: Option<String> = None;
+        for repo in self.repos.clone() {
+            let numbers = self.publishable_numbers_for_repo(&repo);
+            if numbers.is_empty() {
+                continue;
+            }
+            any_publishable = true;
+            // Another publish of this repo is already in flight.
+            if self
+                .runs
+                .iter()
+                .any(|((run_repo, _), entry)| run_repo == &repo && entry.publishing)
+            {
+                continue;
+            }
+            let Some(_trigger) = release_trigger(
+                self.auto_release,
+                numbers.len(),
+                self.last_release_at.get(&repo).copied(),
+                now_unix_secs(),
+                self.auto_release_interval_secs,
+                self.auto_release_min_commits,
+            ) else {
+                continue;
+            };
+            let platform = Platform::from_repo(&repo);
+            if self.current_token_for(&repo).is_none() && !token::supports_cli(platform) {
+                token_error = Some(token::token_required_message(platform, "自动发版"));
+                continue;
+            }
+            self.auto_release_error = None;
+            self.auto_release_in_flight = true;
+            self.auto_release_last_attempt = Some(Instant::now());
+            let close = self.auto_release_close;
+            if !self.start_publish_batch(repo, numbers, close, true, cx) {
+                self.auto_release_in_flight = false;
+            }
+            return;
+        }
+        if !any_publishable {
             self.auto_release_error = None;
             return;
         }
-        // Another publish of the current repo is already in flight.
-        if self
-            .runs
-            .iter()
-            .any(|((repo, _), entry)| repo == &self.repo && entry.publishing)
-        {
-            return;
-        }
-        let Some(_trigger) = release_trigger(
-            self.auto_release,
-            numbers.len(),
-            self.last_release_at.get(&self.repo).copied(),
-            now_unix_secs(),
-            self.auto_release_interval_secs,
-            self.auto_release_min_commits,
-        ) else {
-            return;
-        };
-        let platform = Platform::from_repo(&self.repo);
-        if self.current_token_for(&self.repo).is_none() && !token::supports_cli(platform) {
-            let message = token::token_required_message(platform, "自动发版");
+        if let Some(message) = token_error {
             if self.auto_release_error.as_deref() != Some(message.as_str()) {
                 self.auto_release_error = Some(message);
                 cx.notify();
             }
-            return;
-        }
-        self.auto_release_error = None;
-        self.auto_release_in_flight = true;
-        self.auto_release_last_attempt = Some(Instant::now());
-        let repo = self.repo.clone();
-        let close = self.auto_release_close;
-        if !self.start_publish_batch(repo, numbers, close, true, cx) {
-            self.auto_release_in_flight = false;
         }
     }
 }

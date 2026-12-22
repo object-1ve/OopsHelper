@@ -137,7 +137,6 @@ fn toggle_maximize(window: &mut Window) {
 
 impl OopsHelper {
     pub(super) fn render_titlebar(&self, maximized: bool, cx: &mut Context<Self>) -> Div {
-        let platform_label = Platform::from_repo(&self.repo).label();
         div()
             .flex_none()
             .h(px(40.))
@@ -187,7 +186,7 @@ impl OopsHelper {
                             .flex_none()
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("{platform_label} Issues")),
+                            .child("多仓库 Issues"),
                     ),
             )
             .child(
@@ -243,7 +242,11 @@ impl OopsHelper {
             )
     }
 
-    pub(super) fn render_top_bar(&self, selected: Option<&Issue>, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_top_bar(
+        &self,
+        selected: Option<(&str, &Issue)>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let bar = div()
             .flex_none()
             .h(px(44.))
@@ -255,9 +258,10 @@ impl OopsHelper {
             .border_b_1()
             .border_color(rgb(theme::BORDER));
 
-        if let Some(issue) = selected {
+        if let Some((repo, issue)) = selected {
             let issue_number = issue.number.clone();
-            let run_entry = self.runs.get(&(self.repo.clone(), issue_number.clone()));
+            let key = (repo.to_string(), issue_number.clone());
+            let run_entry = self.runs.get(&key);
             let run_status = run_entry.map(|entry| entry.status);
             let dispatch_label = match run_status {
                 Some(RunStatus::Queued) => "排队中…".to_string(),
@@ -277,8 +281,8 @@ impl OopsHelper {
                 matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
             let stop_visible =
                 matches!(run_status, Some(RunStatus::Queued | RunStatus::Running));
-            let dispatch_number = issue_number.clone();
-            let stop_number = issue_number;
+            let dispatch_key = key.clone();
+            let stop_key = key.clone();
 
             let mut dispatch_button = div()
                 .id("dispatch-button")
@@ -302,7 +306,7 @@ impl OopsHelper {
                     .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
                     .on_click(
                         cx.listener(move |this, _, _, cx| {
-                            this.dispatch_issue(dispatch_number.clone(), cx)
+                            this.dispatch_issue(dispatch_key.clone(), cx)
                         }),
                     );
             }
@@ -323,7 +327,7 @@ impl OopsHelper {
                 .hover(|style| style.bg(rgb(theme::HOVER)))
                 .child("停止")
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.stop_run(stop_number.clone(), cx)
+                    this.stop_run(stop_key.clone(), cx)
                 }));
 
             bar.child(
@@ -342,6 +346,13 @@ impl OopsHelper {
                             .bg(rgb(theme::ACCENT)),
                     )
                     .child(state_dot(&issue.state))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(repo.to_string()),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -391,11 +402,12 @@ impl OopsHelper {
                             })
                             .child(format!(
                                 "在 {} 打开 ↗",
-                                Platform::from_repo(&self.repo).label()
+                                Platform::from_repo(repo).label()
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(url) =
-                                    this.selected_issue().map(|issue| issue.html_url.clone())
+                                if let Some(url) = this
+                                    .selected_issue()
+                                    .map(|(_, issue)| issue.html_url.clone())
                                 {
                                     cx.open_url(&url);
                                 }
@@ -421,10 +433,7 @@ impl OopsHelper {
                         div()
                             .text_size(px(13.))
                             .text_color(rgb(theme::TEXT_MUTED))
-                            .child(format!(
-                                "{} Issues",
-                                Platform::from_repo(&self.repo).label()
-                            )),
+                            .child("多仓库 Issues"),
                     )
                     .child(
                         div()
@@ -432,14 +441,17 @@ impl OopsHelper {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("· {}", self.repo)),
+                            .child(format!("· {} 个仓库", self.repos.len())),
                     ),
             )
             .child(
                 div()
+                    .max_w(px(420.))
+                    .min_w(px(0.))
+                    .truncate()
                     .text_size(px(11.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child(Platform::from_repo(&self.repo).api_label()),
+                    .child(self.repos.join(" · ")),
             )
         }
     }

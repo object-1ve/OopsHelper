@@ -259,7 +259,9 @@ impl OopsHelper {
             return;
         }
         set_repo_dir(&mut self.repo_dirs, repo, &dir);
-        if repo == self.repo {
+        if self.repo_dir_target.as_deref() == Some(repo)
+            && self.repo_dir_input.read(cx).content() != dir
+        {
             self.repo_dir_input
                 .update(cx, |input, cx| input.set_content(dir, cx));
         }
@@ -274,47 +276,56 @@ impl OopsHelper {
             cx.notify();
             return;
         };
-        if !self.repos.contains(&repo) {
-            self.repos.push(repo);
+        let added = !self.repos.contains(&repo);
+        if added {
+            self.repos.push(repo.clone());
         }
         self.ensure_settings_dir_inputs(cx);
         self.settings_repo_input
             .update(cx, |input, cx| input.set_content("", cx));
         self.settings_error = None;
         self.save_config(cx);
+        if added {
+            self.refresh_repo(repo, cx);
+        }
         cx.notify();
     }
 
     pub(super) fn remove_repo(&mut self, repo: &str, cx: &mut Context<Self>) {
-        let was_active = self.repo == repo;
         self.repos.retain(|existing| existing != repo);
         self.repo_dirs.remove(repo);
         self.repo_polls.remove(repo);
         self.poll_etags.retain(|(repo_key, _), _| repo_key != repo);
         self.settings_dir_inputs.remove(repo);
-        if self.repos.is_empty() {
-            let fallback = if was_active {
-                DEFAULT_REPO.to_string()
-            } else {
-                self.repo.clone()
-            };
-            self.repos.push(fallback);
+        self.batch_selected
+            .retain(|(selected_repo, _)| selected_repo != repo);
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|(selected_repo, _)| selected_repo == repo)
+        {
+            self.selected = None;
         }
+        if self.repo_dir_target.as_deref() == Some(repo) {
+            self.repo_dir_target = None;
+        }
+        let added_fallback = if self.repos.is_empty() {
+            self.repos.push(DEFAULT_REPO.to_string());
+            true
+        } else {
+            false
+        };
         self.ensure_settings_dir_inputs(cx);
         self.settings_error = None;
-        if was_active {
-            let next = self.repos[0].clone();
-            let next_dir = self.repo_dirs.get(&next).cloned().unwrap_or_default();
-            self.repo = next.clone();
-            self.repo_input
-                .update(cx, |input, cx| input.set_content(next, cx));
-            self.repo_dir_input
-                .update(cx, |input, cx| input.set_content(next_dir, cx));
+        if added_fallback {
             self.refresh(cx);
-        } else {
-            self.save_config(cx);
-            cx.notify();
+            return;
         }
+        self.merge_persisted_issues();
+        self.ensure_selection();
+        self.sync_repo_dir_input(cx);
+        self.save_config(cx);
+        cx.notify();
     }
 
     pub(super) fn save_settings(&mut self, cx: &mut Context<Self>) {
@@ -647,7 +658,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，可在左侧栏点击标签切换；每个仓库单独保存本地克隆路径。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径。开启「定时自动拉取」后会同时监听所有已配置仓库的 issue。"),
             )
             .child(
                 div()
@@ -658,7 +669,6 @@ impl OopsHelper {
                     .max_h(px(280.))
                     .overflow_y_scroll()
                     .children(self.repos.iter().enumerate().map(|(index, repo)| {
-                        let active = repo == &self.repo;
                         let remove_target = repo.clone();
                         let dir_input = self
                             .settings_dir_inputs
@@ -690,20 +700,7 @@ impl OopsHelper {
                                                     .text_size(px(12.))
                                                     .text_color(rgb(theme::TEXT))
                                                     .child(repo.clone()),
-                                            )
-                                            .when(active, |element| {
-                                                element.child(
-                                                    div()
-                                                        .flex_none()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(rgb(theme::SELECTION))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme::ACCENT))
-                                                        .child("当前"),
-                                                )
-                                            }),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -775,7 +772,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取所有已配置仓库的 issue（当前仓库按左侧状态筛选，其他仓库监听 open issue 并触发自动派发）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会指数退避。"),
+                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取所有已配置仓库的 issue（统一按左侧状态筛选）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会按仓库独立指数退避。"),
             )
             .child(
                 div()
@@ -834,27 +831,29 @@ impl OopsHelper {
                 .child(if checked { "✓" } else { "" })
         }
 
-        let pending = self.publishable_numbers_for_repo().len();
-        let last = self.last_release_at.get(&self.repo).copied();
         let now = now_unix_secs();
-        let remaining = release_interval_remaining_secs(last, now, self.auto_release_interval_secs);
-        let mut status_lines = vec![format!(
-            "当前仓库：{} · 待发布 {} 个 commit · 上次发版：{}",
-            self.repo,
-            pending,
-            format_release_time(last)
-        )];
-        match remaining {
-            Some(0) => status_lines.push("时间条件：已满足（首次发布或间隔已到）".to_string()),
-            Some(secs) => status_lines.push(format!(
-                "时间条件：还需 {}（{secs} 秒）",
-                format_duration(secs)
-            )),
-            None => status_lines.push("时间条件：未启用".to_string()),
+        let mut status_lines = Vec::new();
+        for repo in &self.repos {
+            let pending = self.publishable_numbers_for_repo(repo).len();
+            let last = self.last_release_at.get(repo).copied();
+            let remaining =
+                release_interval_remaining_secs(last, now, self.auto_release_interval_secs);
+            let timing = match remaining {
+                Some(0) => "已满足".to_string(),
+                Some(secs) => format!("还需 {}", format_duration(secs)),
+                None => "未启用".to_string(),
+            };
+            status_lines.push(format!(
+                "{} · 待发布 {} 个 commit · 上次发版：{} · 时间条件：{}",
+                repo,
+                pending,
+                format_release_time(last),
+                timing
+            ));
         }
         if self.auto_release_min_commits > 0 {
             status_lines.push(format!(
-                "数量条件：待发布达到 {} 个 commit",
+                "数量条件：任一仓库待发布达到 {} 个 commit",
                 self.auto_release_min_commits
             ));
         } else {
@@ -871,7 +870,7 @@ impl OopsHelper {
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
                     .child(format!(
-                        "开启后，当前仓库存在已修复未发布的 issue 时，满足以下任一条件会自动批量发布（合并修复分支、推送主分支与 v* 标签、回复 issue）；发布失败会等待 {} 秒后再重试。",
+                        "开启后，任一已配置仓库存在已修复未发布的 issue 时，满足以下任一条件会自动批量发布该仓库（合并修复分支、推送主分支与 v* 标签、回复 issue）；发布失败会等待 {} 秒后再重试。",
                         AUTO_RELEASE_RETRY_SECS
                     )),
             )

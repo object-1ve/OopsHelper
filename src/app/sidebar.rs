@@ -13,14 +13,18 @@ use crate::theme;
 impl OopsHelper {
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let visible = self.visible_issues(cx);
-        let count_text = if self.loading && self.issues.is_empty() {
+        let total = self.total_issue_count();
+        let loading = self.is_loading();
+        let loading_more = self.is_loading_more();
+        let has_more = self.any_has_more();
+        let count_text = if loading && total == 0 {
             "拉取中…".to_string()
         } else {
-            format!("{} / {}", visible.len(), self.issues.len())
+            format!("{} / {}", visible.len(), total)
         };
 
-        // Controls: repo input + fetch button, repo chips, state filter, local filter.
-        let fetch_label = if self.loading { "拉取中…" } else { "拉取" };
+        // Controls: repo input + fetch button, state filter, local filter.
+        let fetch_label = if loading { "拉取中…" } else { "拉取" };
         let fetch_button = div()
             .id("fetch-button")
             .flex_none()
@@ -30,19 +34,19 @@ impl OopsHelper {
             .items_center()
             .justify_center()
             .rounded(px(6.))
-            .bg(if self.loading {
+            .bg(if loading {
                 rgb(theme::POPUP)
             } else {
                 rgb(theme::ACCENT_FILL)
             })
             .text_size(px(12.))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if self.loading {
+            .text_color(if loading {
                 rgb(theme::TEXT_MUTED)
             } else {
                 rgb(theme::ON_ACCENT)
             })
-            .when(!self.loading, |element| {
+            .when(!loading, |element| {
                 element
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
@@ -233,44 +237,10 @@ impl OopsHelper {
                     }),
             );
 
-        let repo_chips = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(5.))
-            .children(self.repos.iter().enumerate().map(|(index, repo)| {
-                let active = repo == &self.repo;
-                let repo_name = repo.clone();
-                div()
-                    .id(("repo-chip", index))
-                    .px(px(7.))
-                    .py(px(2.))
-                    .rounded(px(5.))
-                    .text_size(px(11.))
-                    .text_color(if active {
-                        rgb(theme::ACCENT)
-                    } else {
-                        rgb(theme::TEXT_MUTED)
-                    })
-                    .when(active, |element| {
-                        element
-                            .bg(rgb(theme::SELECTION))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |element| {
-                        element
-                            .bg(rgb(theme::POPUP))
-                            .border_1()
-                            .border_color(rgb(theme::BORDER))
-                            .cursor_pointer()
-                            .hover(|style| {
-                                style.bg(rgb(theme::HOVER)).text_color(rgb(theme::TEXT))
-                            })
-                    })
-                    .child(repo.clone())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_repo(repo_name.clone(), cx)
-                    }))
-            }));
+        let dir_label = match self.repo_dir_target.as_deref() {
+            Some(repo) if !repo.is_empty() => format!("本地仓库路径（{repo}）"),
+            _ => "本地仓库路径（OMP 工作目录）".to_string(),
+        };
 
         let controls = div()
             .flex_none()
@@ -281,11 +251,10 @@ impl OopsHelper {
             .flex_col()
             .gap(px(7.))
             .child(repo_row)
-            .when(self.repos.len() > 1, |element| element.child(repo_chips))
             .child(state_tabs)
             .child(self.filter_input.clone())
             .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
-            .child(field_label("本地仓库路径（OMP 工作目录）"))
+            .child(field_label(dir_label))
             .child(self.repo_dir_input.clone())
             .child(auto_row)
             .child(resume_row)
@@ -312,10 +281,10 @@ impl OopsHelper {
 
         // Issue list.
         let list_content: Div = if visible.is_empty() {
-            let message = if self.loading {
+            let message = if loading && total == 0 {
                 "正在拉取 issues…"
-            } else if self.issues.is_empty() {
-                "没有可用 issue（PR 已过滤）。检查仓库名后点击刷新。"
+            } else if total == 0 {
+                "没有可用 issue（PR 已过滤）。在设置 → 仓库中添加仓库后点击刷新。"
             } else {
                 "当前筛选没有匹配的 issue。"
             };
@@ -327,20 +296,21 @@ impl OopsHelper {
                 .child(message)
         } else {
             div().flex().flex_col().pb(px(6.)).children(
-                visible.into_iter().map(|issue| {
-                    let issue_id = issue.id;
+                visible.into_iter().map(|(repo, issue)| {
+                    let repo_name = repo.to_string();
                     let issue_number = issue.number.clone();
-                    let selected = self.selected_id == Some(issue_id);
+                    let selected = self.is_selected(repo, &issue_number);
                     let author = issue
                         .user
                         .as_ref()
                         .map(|user| user.login.as_str())
                         .unwrap_or("unknown");
-                    let run_entry = self.runs.get(&(self.repo.clone(), issue_number.clone()));
+                    let run_key = (repo_name.clone(), issue_number.clone());
+                    let run_entry = self.runs.get(&run_key);
                     let run_status = run_entry.map(|entry| entry.status);
                     let selectable = run_entry.is_some_and(Self::run_publishable)
                         || issue.state == "open";
-                    let batch_checked = self.batch_selected.contains(&issue_number);
+                    let batch_checked = self.batch_selected.contains(&run_key);
                     let (run_label, run_color) = run_status
                         .map(run_status_style)
                         .unwrap_or(("", theme::TEXT_DIM));
@@ -360,9 +330,14 @@ impl OopsHelper {
                         None => String::new(),
                     };
                     let status_hints = issue_status_hints(&issue.state, run_entry);
+                    let select_repo = repo_name.clone();
+                    let select_number = issue_number.clone();
+                    let check_key = run_key.clone();
+                    let check_repo = repo_name.clone();
+                    let check_number = issue_number.clone();
 
                     div()
-                        .id(format!("issue-row-{issue_number}"))
+                        .id(format!("issue-row-{repo_name}-{issue_number}"))
                         .w_full()
                         .px(px(12.))
                         .py(px(9.))
@@ -374,7 +349,9 @@ impl OopsHelper {
                         .when(!selected, |element| {
                             element.hover(|style| style.bg(rgb(theme::HOVER)))
                         })
-                        .on_click(cx.listener(move |this, _, _, cx| this.select_issue(issue_id, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_issue(select_repo.clone(), select_number.clone(), cx)
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -384,7 +361,7 @@ impl OopsHelper {
                                 .when(selectable, |element| {
                                     element.child(
                                         div()
-                                            .id(format!("batch-check-{issue_number}"))
+                                            .id(format!("batch-check-{check_repo}-{check_number}"))
                                             .flex_none()
                                             .size(px(14.))
                                             .rounded(px(3.))
@@ -407,7 +384,7 @@ impl OopsHelper {
                                             .child(if batch_checked { "✓" } else { "" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.toggle_batch_select(issue_number.clone(), cx);
+                                                this.toggle_batch_select(check_key.clone(), cx);
                                             })),
                                     )
                                 })
@@ -447,17 +424,14 @@ impl OopsHelper {
                                 .pl(px(16.))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme::TEXT_MUTED))
-                                .child(format!("@{author}"))
-                                .child("·")
-                                .child(short_date(&issue.updated_at))
-                                .when(issue.comments > 0, |element| {
-                                    element.child(format!("· {} 评", issue.comments))
-                                })
-                                .children(issue.labels.iter().take(3).map(|label| {
-                                    let color =
-                                        parse_hex_color(label.color.as_deref().unwrap_or(""));
-                                    div().size(px(6.)).rounded_full().bg(rgb(color))
-                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .child(repo_name.clone()),
+                                )
                                 .when(run_status.is_some(), |element| {
                                     element.child(
                                         div()
@@ -468,6 +442,27 @@ impl OopsHelper {
                                             .child(run_text),
                                     )
                                 }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(16.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(format!("@{author}"))
+                                .child("·")
+                                .child(short_date(&issue.updated_at))
+                                .when(issue.comments > 0, |element| {
+                                    element.child(format!("· {} 评", issue.comments))
+                                })
+                                .children(issue.labels.iter().take(3).map(|label| {
+                                    let color =
+                                        parse_hex_color(label.color.as_deref().unwrap_or(""));
+                                    div().size(px(6.)).rounded_full().bg(rgb(color))
+                                })),
                         )
                         .when(!status_hints.is_empty(), move |element| {
                             element.child(
@@ -499,7 +494,7 @@ impl OopsHelper {
                     .text_size(px(10.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child("ISSUES"),
+                    .child(format!("ISSUES · {} 仓库", self.repos.len())),
             )
             .child(
                 div()
@@ -508,9 +503,9 @@ impl OopsHelper {
                     .child(count_text),
             );
 
-        let publishable_total = self.publishable_numbers_for_repo().len();
-        let selected_publishable = self.batch_publishable_numbers();
-        let selected_closable = self.batch_closable_numbers();
+        let publishable_total = self.publishable_keys().len();
+        let selected_publishable = self.batch_publishable_keys();
+        let selected_closable = self.batch_closable_keys();
         let selected_total = self.batch_selected.len();
 
         let batch_bar = div()
@@ -666,15 +661,15 @@ impl OopsHelper {
                     .border_color(rgb(theme::BORDER))
                     .bg(rgb(theme::POPUP))
                     .text_size(px(12.))
-                    .text_color(if self.loading_more {
+                    .text_color(if loading_more {
                         rgb(theme::TEXT_DIM)
                     } else {
                         rgb(theme::ACCENT)
                     })
-                    .when(!self.loading_more, |element| {
+                    .when(!loading_more, |element| {
                         element.cursor_pointer().hover(|style| style.bg(rgb(theme::HOVER)))
                     })
-                    .child(if self.loading_more {
+                    .child(if loading_more {
                         "加载中…"
                     } else {
                         "加载更多"
@@ -708,7 +703,7 @@ impl OopsHelper {
                     .child(list_header)
                     .child(batch_bar)
                     .child(list)
-                    .when(self.has_more || self.loading_more, |element| {
+                    .when(has_more || loading_more, |element| {
                         element.child(load_more_footer)
                     }),
             )

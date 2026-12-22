@@ -136,8 +136,7 @@ impl OopsHelper {
         }
     }
 
-    pub(super) fn resume_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number);
+    pub(super) fn resume_issue(&mut self, key: (String, IssueNumber), cx: &mut Context<Self>) {
         let Some(entry) = self.runs.get_mut(&key) else {
             return;
         };
@@ -170,28 +169,20 @@ impl OopsHelper {
         if !self.auto_dispatch || self.shutting_down {
             return;
         }
-        let active_repo = self.repo.clone();
-        let active_dir = self.current_repo_dir(cx);
-        let mut targets: Vec<(String, Vec<Issue>, Result<PathBuf, String>)> = vec![(
-            active_repo.clone(),
-            self.issues.clone(),
-            active_dir,
-        )];
-        for repo in &self.repos {
-            if repo == &active_repo {
-                continue;
-            }
-            let Some(poll) = self.repo_polls.get(repo) else {
+        self.remember_repo_dir(cx);
+        let mut targets: Vec<(String, Vec<Issue>, Result<PathBuf, String>)> = Vec::new();
+        for repo in self.repos.clone() {
+            let Some(poll) = self.repo_polls.get(&repo) else {
                 continue;
             };
             if poll.issues.is_empty() {
                 continue;
             }
-            let dir = match self.repo_dirs.get(repo).map(String::as_str) {
+            let dir = match self.repo_dirs.get(&repo).map(String::as_str) {
                 Some(raw) if !raw.trim().is_empty() => validate_local_repo(raw),
                 _ => Err("请先在设置中填写该仓库的本地仓库路径（Git 仓库根目录）".to_string()),
             };
-            targets.push((repo.clone(), poll.issues.clone(), dir));
+            targets.push((repo, poll.issues.clone(), dir));
         }
         let mut added = 0usize;
         let mut dispatch_error = None;
@@ -203,11 +194,7 @@ impl OopsHelper {
                 Ok(dir) => dir,
                 Err(message) => {
                     if !candidates.is_empty() {
-                        dispatch_error = Some(if repo == active_repo {
-                            format!("自动派发已暂停：{message}")
-                        } else {
-                            format!("自动派发已暂停（{repo}）：{message}")
-                        });
+                        dispatch_error = Some(format!("自动派发已暂停（{repo}）：{message}"));
                     }
                     continue;
                 }
@@ -234,25 +221,26 @@ impl OopsHelper {
         }
     }
 
-    pub(super) fn dispatch_issue(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
-        let Some(issue) = self
-            .issues
-            .iter()
-            .find(|issue| issue.number == number)
+    pub(super) fn dispatch_issue(&mut self, key: (String, IssueNumber), cx: &mut Context<Self>) {
+        let (repo, number) = key.clone();
+        let issue = self
+            .repo_polls
+            .get(&repo)
+            .and_then(|poll| poll.issues.iter().find(|issue| issue.number == number))
             .cloned()
-        else {
+            .or_else(|| self.runs.get(&key).map(|entry| entry.issue.clone()));
+        let Some(issue) = issue else {
             return;
         };
-        let key = (self.repo.clone(), number.clone());
         match self.runs.get(&key).map(|entry| entry.status) {
             Some(status) if is_resumable(status) => {
-                self.resume_issue(number, cx);
+                self.resume_issue(key, cx);
                 return;
             }
             Some(status) if status.is_active() => return,
             _ => {}
         }
-        let repo_dir = match self.current_repo_dir(cx) {
+        let repo_dir = match self.repo_dir_for(&repo, cx) {
             Ok(dir) => dir,
             Err(message) => {
                 self.dispatch_error = Some(message);
@@ -456,8 +444,7 @@ impl OopsHelper {
         .detach();
     }
 
-    pub(super) fn stop_run(&mut self, number: IssueNumber, cx: &mut Context<Self>) {
-        let key = (self.repo.clone(), number);
+    pub(super) fn stop_run(&mut self, key: (String, IssueNumber), cx: &mut Context<Self>) {
         let Some(status) = self.runs.get(&key).map(|entry| entry.status) else {
             return;
         };
