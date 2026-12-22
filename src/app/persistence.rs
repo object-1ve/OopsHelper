@@ -1,6 +1,6 @@
 //! Config / runs persistence, local artifact paths and repo path validation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -88,6 +88,7 @@ pub(super) fn parse_persisted_runs(text: &str) -> Vec<(String, IssueNumber, RunE
                 active_since: None,
                 log_path: run.log_path.map(PathBuf::from),
                 scroll: ScrollHandle::new(),
+                expanded_session: HashSet::new(),
                 control: None,
                 publish_base: run.publish_base,
                 publish_commit: run.publish_commit,

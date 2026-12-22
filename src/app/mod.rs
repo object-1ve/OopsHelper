@@ -256,6 +256,8 @@ struct RunEntry {
     log_path: Option<PathBuf>,
     /// Scroll state for the omp session transcript panel.
     scroll: ScrollHandle,
+    /// Session item keys whose details are expanded in the transcript.
+    pub(super) expanded_session: HashSet<String>,
     control: Option<RunControl>,
     publish_base: Option<String>,
     publish_commit: Option<String>,
@@ -284,6 +286,7 @@ impl RunEntry {
             active_since: None,
             log_path: None,
             scroll: ScrollHandle::new(),
+            expanded_session: HashSet::new(),
             control: None,
             publish_base: None,
             publish_commit: None,

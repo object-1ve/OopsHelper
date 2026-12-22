@@ -3,8 +3,8 @@
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
 use super::markdown::{
-    MAX_SESSION_LINES, parse_session_output, render_markdown, render_session_items,
-    strip_trailing_answer,
+    MAX_SESSION_LINES, SessionItem, ToolStatus, parse_session_output, render_markdown,
+    render_session_items, strip_trailing_answer,
 };
 use super::persistence::validate_local_repo;
 use super::runs::is_resumable;
@@ -13,11 +13,25 @@ use super::widgets::{
     short_hash, state_badge,
 };
 use super::{OopsHelper, PublishAction};
-use crate::forge::{Issue, Platform};
+use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::RunStatus;
 use crate::theme;
 
 impl OopsHelper {
+    pub(super) fn toggle_session_item(
+        &mut self,
+        key: (String, IssueNumber),
+        item: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.runs.get_mut(&key) {
+            if !entry.expanded_session.insert(item.clone()) {
+                entry.expanded_session.remove(&item);
+            }
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_run_card(
         &self,
         repo: &str,
@@ -215,6 +229,39 @@ impl OopsHelper {
                     strip_trailing_answer(&mut items, summary);
                 }
                 if !items.is_empty() {
+                    let tool_count = items
+                        .iter()
+                        .filter(|item| matches!(item, SessionItem::Tool(_)))
+                        .count();
+                    let thinking_count = items
+                        .iter()
+                        .filter(|item| matches!(item, SessionItem::Thinking(_)))
+                        .count();
+                    let error_count = items
+                        .iter()
+                        .filter(|item| {
+                            matches!(
+                                item,
+                                SessionItem::Tool(tool) if tool.status == ToolStatus::Error
+                            )
+                        })
+                        .count();
+                    let mut meta_parts = Vec::new();
+                    if tool_count > 0 {
+                        meta_parts.push(format!("{tool_count} 个工具"));
+                    }
+                    if thinking_count > 0 {
+                        meta_parts.push(format!("{thinking_count} 次思考"));
+                    }
+                    if error_count > 0 {
+                        meta_parts.push(format!("{error_count} 个失败"));
+                    }
+                    if transcript.truncated {
+                        meta_parts.push(format!(
+                            "仅显示最近 {} 行 / 共 {} 行",
+                            MAX_SESSION_LINES, transcript.total_lines
+                        ));
+                    }
                     let mut header = div()
                         .flex()
                         .items_center()
@@ -227,22 +274,19 @@ impl OopsHelper {
                                 .text_color(rgb(theme::TEXT_MUTED))
                                 .child("OMP 会话记录"),
                         );
-                    if transcript.truncated {
+                    if !meta_parts.is_empty() {
                         header = header.child(
                             div()
                                 .text_size(px(10.))
                                 .text_color(rgb(theme::TEXT_DIM))
-                                .child(format!(
-                                    "仅显示最近 {} 行 / 共 {} 行",
-                                    MAX_SESSION_LINES, transcript.total_lines
-                                )),
+                                .child(meta_parts.join(" · ")),
                         );
                     }
                     card = card.child(header).child(
                         div()
                             .id(format!("omp-session-scroll-{}", issue.number))
                             .w_full()
-                            .max_h(px(260.))
+                            .max_h(px(360.))
                             .overflow_y_scroll()
                             .track_scroll(&entry.scroll)
                             .scrollbar_width(px(8.))
@@ -257,8 +301,15 @@ impl OopsHelper {
                                     .min_w(px(0.))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(5.))
-                                    .children(render_session_items(&items, &mut md_id)),
+                                    .gap(px(6.))
+                                    .children(render_session_items(
+                                        &items,
+                                        &mut md_id,
+                                        &entry.expanded_session,
+                                        entry.status.is_active(),
+                                        cx,
+                                        &key,
+                                    )),
                             ),
                     );
                 }

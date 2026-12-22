@@ -15,6 +15,7 @@ mod rpc;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,8 +69,17 @@ struct RunInner {
     awaiting_settle: bool,
 }
 
+#[derive(Default)]
+struct ThinkingState {
+    text: String,
+    started: Option<Instant>,
+    emitted: bool,
+}
+
 struct RunShared {
     inner: Mutex<RunInner>,
+    tool_starts: Mutex<HashMap<String, Instant>>,
+    thinking: Mutex<ThinkingState>,
 }
 
 impl RunShared {
@@ -90,6 +100,8 @@ impl RunShared {
                 log,
                 awaiting_settle: false,
             }),
+            tool_starts: Mutex::new(HashMap::new()),
+            thinking: Mutex::new(ThinkingState::default()),
         }
     }
 
@@ -127,6 +139,85 @@ impl RunShared {
         let trimmed = text.trim();
         if !trimmed.is_empty() {
             self.lock().snapshot.final_answer = trimmed.to_string();
+        }
+    }
+
+    fn tool_started(&self, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.tool_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key.to_string(), Instant::now());
+    }
+
+    fn tool_finished(&self, key: &str) -> Option<u64> {
+        if key.is_empty() {
+            return None;
+        }
+        let started = self
+            .tool_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(key)?;
+        Some(started.elapsed().as_millis() as u64)
+    }
+
+    fn reset_thinking(&self) {
+        let mut state = self
+            .thinking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = ThinkingState::default();
+    }
+
+    fn thinking_start(&self) {
+        let mut state = self
+            .thinking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = ThinkingState {
+            started: Some(Instant::now()),
+            ..Default::default()
+        };
+    }
+
+    fn thinking_delta(&self, delta: &str) {
+        let mut state = self
+            .thinking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.started.is_none() {
+            state.started = Some(Instant::now());
+        }
+        state.text.push_str(delta);
+    }
+
+    /// Emit the accumulated thinking block once (falling back to the full
+    /// content from `message_end` when no deltas streamed).
+    fn finish_thinking(&self, fallback: &str) -> Option<(String, Option<u64>)> {
+        let mut state = self
+            .thinking
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.emitted {
+            return None;
+        }
+        let text = if !state.text.trim().is_empty() {
+            std::mem::take(&mut state.text)
+        } else {
+            fallback.to_string()
+        };
+        let duration_ms = state
+            .started
+            .take()
+            .map(|started| started.elapsed().as_millis() as u64);
+        state.emitted = true;
+        if text.trim().is_empty() {
+            None
+        } else {
+            Some((text, duration_ms))
         }
     }
 

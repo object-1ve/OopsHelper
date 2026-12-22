@@ -1,17 +1,22 @@
 //! Lightweight Markdown and omp session transcript rendering.
 //!
-//! omp's RPC stream mixes streamed assistant text (Markdown) with bracketed
-//! tool/status lines. This module classifies those lines, parses the Markdown
-//! subset used by assistant replies, and renders both as GPUI elements.
+//! omp's RPC stream mixes streamed assistant text (Markdown) with structured
+//! tool/thinking/usage events (and legacy bracketed lines from older runs).
+//! This module parses both into session items and renders them as compact tool
+//! cards, collapsible thinking sections, usage footers and Markdown replies.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use gpui::{
-    Div, ElementId, FontWeight, HighlightStyle, InteractiveText, SharedString, StyledText,
-    UnderlineStyle, div, prelude::*, px, rgb,
+    AnyElement, Context, Div, ElementId, FontWeight, HighlightStyle, InteractiveText,
+    SharedString, StyledText, UnderlineStyle, div, prelude::*, px, rgb, rgba,
 };
+use serde::Deserialize;
 
+use super::OopsHelper;
 use crate::changelog::{Inline, parse_inline};
+use crate::forge::IssueNumber;
 use crate::theme;
 
 /// Maximum number of raw output lines kept in the rendered transcript tail.
@@ -201,10 +206,10 @@ fn parse_list_item(raw: &str) -> Option<MarkdownBlock> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionTone {
-    Tool,
     Muted,
     Info,
     Success,
+    Warning,
     Error,
 }
 
@@ -214,30 +219,135 @@ pub(super) struct SessionEvent {
     pub tone: SessionTone,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum SessionItem {
-    Event(SessionEvent),
-    Markdown(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolStatus {
+    Running,
+    Done,
+    Error,
+    Cancelled,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ToolCallView {
+    pub id: String,
+    pub name: String,
+    pub target: String,
+    pub detail: String,
+    pub intent: String,
+    pub status: ToolStatus,
+    pub duration_ms: Option<u64>,
+    pub summary: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ThinkingBlock {
+    pub text: String,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct UsageInfo {
+    pub model: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub total: u64,
+    pub cost: f64,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum SessionItem {
+    Event(SessionEvent),
+    Markdown(String),
+    Thinking(ThinkingBlock),
+    Tool(ToolCallView),
+    Usage(UsageInfo),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(super) struct SessionTranscript {
     pub items: Vec<SessionItem>,
     pub total_lines: usize,
     pub truncated: bool,
 }
 
+#[derive(Deserialize)]
+struct ToolStartPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    detail: String,
+    #[serde(default)]
+    intent: String,
+}
+
+#[derive(Deserialize)]
+struct ToolEndPayload {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+    #[serde(default)]
+    summary: String,
+    #[serde(default)]
+    output: String,
+}
+
+#[derive(Deserialize)]
+struct ThinkingPayload {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct UsagePayload {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    cache_read: u64,
+    #[serde(default)]
+    cache_write: u64,
+    #[serde(default)]
+    total: u64,
+    #[serde(default)]
+    cost: f64,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
 fn classify_event(line: &str) -> Option<SessionEvent> {
     let trimmed = line.trim();
-    let tone = if trimmed.starts_with("[工具]") {
-        SessionTone::Tool
-    } else if trimmed.starts_with("[工具失败]")
-        || trimmed.starts_with("[失败]")
+    let tone = if trimmed.starts_with("[工具]")
+        || trimmed.starts_with("[工具完成]")
+        || trimmed.starts_with("[工具失败]")
+    {
+        return None;
+    } else if trimmed.starts_with("[失败]")
         || trimmed.starts_with("[扩展错误]")
         || trimmed.starts_with("[stderr]")
         || trimmed.starts_with("[中止]")
+        || trimmed.starts_with("[omp error")
     {
         SessionTone::Error
+    } else if trimmed.starts_with("[omp warn") {
+        SessionTone::Warning
     } else if trimmed.starts_with("[完成]") {
         SessionTone::Success
     } else if trimmed.starts_with("[RPC]")
@@ -247,8 +357,7 @@ fn classify_event(line: &str) -> Option<SessionEvent> {
         || trimmed.starts_with("[继续]")
     {
         SessionTone::Info
-    } else if trimmed.starts_with("[工具完成]")
-        || trimmed.starts_with("[已停止]")
+    } else if trimmed.starts_with("[已停止]")
         || trimmed.starts_with("[stdout]")
         || trimmed.starts_with("[omp ")
     {
@@ -273,7 +382,110 @@ fn flush_markdown(items: &mut Vec<SessionItem>, markdown: &mut Vec<&str>) {
     }
 }
 
-/// Split raw omp RPC output into status/tool events and contiguous assistant
+fn next_generated_tool_id(counter: &mut usize) -> String {
+    let id = format!("legacy-{}", *counter);
+    *counter += 1;
+    id
+}
+
+fn apply_tool_end(
+    items: &mut Vec<SessionItem>,
+    payload: ToolEndPayload,
+    generated_id: &mut usize,
+) {
+    let status = if payload.is_error {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Done
+    };
+    let index = if !payload.id.trim().is_empty() {
+        items
+            .iter()
+            .rposition(|item| matches!(item, SessionItem::Tool(tool) if tool.id == payload.id))
+    } else {
+        items
+            .iter()
+            .rposition(|item| {
+                matches!(item, SessionItem::Tool(tool)
+                    if tool.status == ToolStatus::Running
+                        && (payload.name.is_empty() || tool.name == payload.name))
+            })
+            .or_else(|| {
+                items.iter().rposition(|item| {
+                    matches!(item, SessionItem::Tool(tool) if tool.status == ToolStatus::Running)
+                })
+            })
+    };
+    if let Some(index) = index {
+        if let Some(SessionItem::Tool(tool)) = items.get_mut(index) {
+            tool.status = status;
+            if payload.duration_ms.is_some() {
+                tool.duration_ms = payload.duration_ms;
+            }
+            if !payload.summary.is_empty() {
+                tool.summary = payload.summary;
+            }
+            if !payload.output.is_empty() {
+                tool.output = payload.output;
+            }
+            if tool.name.is_empty() && !payload.name.is_empty() {
+                tool.name = payload.name;
+            }
+            return;
+        }
+    }
+    let id = if payload.id.trim().is_empty() {
+        next_generated_tool_id(generated_id)
+    } else {
+        payload.id
+    };
+    items.push(SessionItem::Tool(ToolCallView {
+        id,
+        name: payload.name,
+        target: String::new(),
+        detail: String::new(),
+        intent: String::new(),
+        status,
+        duration_ms: payload.duration_ms,
+        summary: payload.summary,
+        output: payload.output,
+    }));
+}
+
+fn finish_legacy_tool(
+    items: &mut Vec<SessionItem>,
+    name: &str,
+    status: ToolStatus,
+    generated_id: &mut usize,
+) {
+    let name = name.trim();
+    let index = items.iter().rposition(|item| {
+        matches!(item, SessionItem::Tool(tool)
+            if tool.status == ToolStatus::Running
+                && (name.is_empty() || tool.name == name))
+    });
+    if let Some(index) = index {
+        if let Some(SessionItem::Tool(tool)) = items.get_mut(index) {
+            tool.status = status;
+        }
+        return;
+    }
+    let id = next_generated_tool_id(generated_id);
+    items.push(SessionItem::Tool(ToolCallView {
+        id,
+        name: name.to_string(),
+        target: String::new(),
+        detail: String::new(),
+        intent: String::new(),
+        status,
+        duration_ms: None,
+        summary: String::new(),
+        output: String::new(),
+    }));
+}
+
+/// Split raw omp RPC output into structured session items (tool cards,
+/// thinking sections, usage footers, notices) and contiguous assistant
 /// Markdown chunks, keeping only the last `max_lines` raw lines.
 pub(super) fn parse_session_output(output: &str, max_lines: usize) -> SessionTranscript {
     let all_lines: Vec<&str> = output.lines().collect();
@@ -289,12 +501,107 @@ pub(super) fn parse_session_output(output: &str, max_lines: usize) -> SessionTra
     let truncated = start > 0;
     let mut items = Vec::new();
     let mut markdown: Vec<&str> = Vec::new();
+    let mut generated_id = 0usize;
 
     for line in &all_lines[start..] {
-        if let Some(event) = classify_event(line) {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("[工具开始] ") {
+            flush_markdown(&mut items, &mut markdown);
+            match serde_json::from_str::<ToolStartPayload>(rest) {
+                Ok(payload) => {
+                    let id = if payload.id.trim().is_empty() {
+                        next_generated_tool_id(&mut generated_id)
+                    } else {
+                        payload.id
+                    };
+                    items.push(SessionItem::Tool(ToolCallView {
+                        id,
+                        name: payload.name,
+                        target: payload.target,
+                        detail: payload.detail,
+                        intent: payload.intent,
+                        status: ToolStatus::Running,
+                        duration_ms: None,
+                        summary: String::new(),
+                        output: String::new(),
+                    }));
+                }
+                Err(_) => items.push(SessionItem::Event(SessionEvent {
+                    text: trimmed.to_string(),
+                    tone: SessionTone::Muted,
+                })),
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[工具结束] ") {
+            flush_markdown(&mut items, &mut markdown);
+            match serde_json::from_str::<ToolEndPayload>(rest) {
+                Ok(payload) => apply_tool_end(&mut items, payload, &mut generated_id),
+                Err(_) => items.push(SessionItem::Event(SessionEvent {
+                    text: trimmed.to_string(),
+                    tone: SessionTone::Muted,
+                })),
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[思考] ") {
+            flush_markdown(&mut items, &mut markdown);
+            match serde_json::from_str::<ThinkingPayload>(rest) {
+                Ok(payload) => {
+                    if !payload.text.trim().is_empty() {
+                        items.push(SessionItem::Thinking(ThinkingBlock {
+                            text: payload.text,
+                            duration_ms: payload.duration_ms,
+                        }));
+                    }
+                }
+                Err(_) => items.push(SessionItem::Event(SessionEvent {
+                    text: trimmed.to_string(),
+                    tone: SessionTone::Muted,
+                })),
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[用量] ") {
+            flush_markdown(&mut items, &mut markdown);
+            match serde_json::from_str::<UsagePayload>(rest) {
+                Ok(payload) => items.push(SessionItem::Usage(UsageInfo {
+                    model: payload.model,
+                    input: payload.input,
+                    output: payload.output,
+                    cache_read: payload.cache_read,
+                    cache_write: payload.cache_write,
+                    total: payload.total,
+                    cost: payload.cost,
+                    duration_ms: payload.duration_ms,
+                })),
+                Err(_) => items.push(SessionItem::Event(SessionEvent {
+                    text: trimmed.to_string(),
+                    tone: SessionTone::Muted,
+                })),
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("[工具] ") {
+            flush_markdown(&mut items, &mut markdown);
+            let (name, target) = rest
+                .split_once(" · ")
+                .map(|(name, target)| (name.trim().to_string(), target.trim().to_string()))
+                .unwrap_or_else(|| (rest.trim().to_string(), String::new()));
+            let id = next_generated_tool_id(&mut generated_id);
+            items.push(SessionItem::Tool(ToolCallView {
+                id,
+                name,
+                target,
+                detail: String::new(),
+                intent: String::new(),
+                status: ToolStatus::Running,
+                duration_ms: None,
+                summary: String::new(),
+                output: String::new(),
+            }));
+        } else if let Some(rest) = trimmed.strip_prefix("[工具完成] ") {
+            flush_markdown(&mut items, &mut markdown);
+            finish_legacy_tool(&mut items, rest, ToolStatus::Done, &mut generated_id);
+        } else if let Some(rest) = trimmed.strip_prefix("[工具失败] ") {
+            flush_markdown(&mut items, &mut markdown);
+            finish_legacy_tool(&mut items, rest, ToolStatus::Error, &mut generated_id);
+        } else if let Some(event) = classify_event(line) {
             flush_markdown(&mut items, &mut markdown);
             items.push(SessionItem::Event(event));
-        } else if line.trim().is_empty() {
+        } else if trimmed.is_empty() {
             if !markdown.is_empty() {
                 markdown.push("");
             }
@@ -521,34 +828,528 @@ pub(super) fn render_markdown(
     container
 }
 
-/// Render a classified session transcript into stacked rows.
-pub(super) fn render_session_items(items: &[SessionItem], id_counter: &mut u64) -> Vec<Div> {
-    items
-        .iter()
-        .map(|item| match item {
-            SessionItem::Event(event) => {
-                let color = match event.tone {
-                    SessionTone::Tool => theme::TEXT_MUTED,
-                    SessionTone::Muted => theme::TEXT_DIM,
-                    SessionTone::Info => theme::ACCENT,
-                    SessionTone::Success => theme::OPEN,
-                    SessionTone::Error => theme::ERROR,
-                };
-                let line = div()
+fn format_tool_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1_000)
+    }
+}
+
+fn format_tokens(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{:.2}M", count as f64 / 1_000_000.0)
+    } else if count >= 1_000 {
+        format!("{:.1}k", count as f64 / 1_000.0)
+    } else {
+        count.to_string()
+    }
+}
+
+fn tool_label(name: &str) -> String {
+    match name {
+        "bash" | "shell" => "Bash".into(),
+        "edit" | "ast_edit" => "Edit".into(),
+        "write" => "Write".into(),
+        "read" => "Read".into(),
+        "grep" => "Grep".into(),
+        "glob" => "Glob".into(),
+        "find" => "Find".into(),
+        "web_search" => "WebSearch".into(),
+        "web_fetch" => "WebFetch".into(),
+        "todo" => "Todo".into(),
+        "task" => "Task".into(),
+        "think" => "Think".into(),
+        other if other.is_empty() => "Tool".into(),
+        other => other.to_string(),
+    }
+}
+
+fn section_label(text: &str) -> Div {
+    div()
+        .text_size(px(10.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_DIM))
+        .child(text.to_string())
+}
+
+fn code_lines(text: &str, color: u32) -> Vec<Div> {
+    text.lines()
+        .map(|line| {
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .text_color(rgb(color))
+                .child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                })
+        })
+        .collect()
+}
+
+fn code_block(text: &str, color: u32) -> Div {
+    div()
+        .w_full()
+        .min_w(px(0.))
+        .p(px(8.))
+        .rounded(px(4.))
+        .bg(rgb(theme::FRAME))
+        .border_1()
+        .border_color(rgb(theme::BORDER_SOFT))
+        .font_family("Consolas")
+        .text_size(px(10.5))
+        .line_height(px(16.))
+        .flex()
+        .flex_col()
+        .children(code_lines(text, color))
+}
+
+fn muted_lines(text: &str) -> Vec<Div> {
+    text.lines()
+        .map(|line| {
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .child(if line.is_empty() {
+                    " ".to_string()
+                } else {
+                    line.to_string()
+                })
+        })
+        .collect()
+}
+
+fn render_session_event(event: &SessionEvent) -> AnyElement {
+    let (glyph, color) = match event.tone {
+        SessionTone::Muted => ("·", theme::TEXT_DIM),
+        SessionTone::Info => ("›", theme::ACCENT),
+        SessionTone::Success => ("✓", theme::OPEN),
+        SessionTone::Warning => ("!", theme::PAUSED),
+        SessionTone::Error => ("✕", theme::ERROR),
+    };
+    let row = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_start()
+        .gap(px(6.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(14.))
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .child(glyph),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .text_color(rgb(color))
+                .child(event.text.clone()),
+        );
+    if matches!(event.tone, SessionTone::Error | SessionTone::Warning) {
+        row.px(px(8.))
+            .py(px(5.))
+            .rounded(px(5.))
+            .bg(rgba((color << 8) | 0x14))
+            .border_1()
+            .border_color(rgba((color << 8) | 0x33))
+            .into_any_element()
+    } else {
+        row.px(px(4.))
+            .py(px(1.))
+            .into_any_element()
+    }
+}
+
+fn render_thinking_item(
+    thinking: &ThinkingBlock,
+    item_key: &str,
+    expanded: bool,
+    cx: &mut Context<OopsHelper>,
+    run_key: &(String, IssueNumber),
+) -> AnyElement {
+    let duration = match thinking.duration_ms {
+        Some(ms) if ms >= 1_000 => format!("{:.1}s", ms as f64 / 1_000.0),
+        Some(ms) if ms > 0 => format!("{ms}ms"),
+        _ => String::new(),
+    };
+    let toggle_key = item_key.to_string();
+    let toggle_run = run_key.clone();
+    let mut container = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .id(format!("session-toggle-{item_key}"))
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .px(px(4.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(theme::HOVER)))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(if expanded { "▾" } else { "▸" }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("思考"),
+                )
+                .when(!duration.is_empty(), |element| {
+                    element.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(duration),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_session_item(toggle_run.clone(), toggle_key.clone(), cx)
+                })),
+        );
+    if expanded {
+        container = container.child(
+            div()
+                .w_full()
+                .min_w(px(0.))
+                .pl(px(12.))
+                .ml(px(5.))
+                .border_l_1()
+                .border_color(rgb(theme::BORDER))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .children(muted_lines(&thinking.text)),
+        );
+    }
+    container.into_any_element()
+}
+
+fn render_tool_item(
+    tool: &ToolCallView,
+    item_key: &str,
+    expanded: bool,
+    run_active: bool,
+    cx: &mut Context<OopsHelper>,
+    run_key: &(String, IssueNumber),
+) -> AnyElement {
+    let status = if tool.status == ToolStatus::Running && !run_active {
+        ToolStatus::Cancelled
+    } else {
+        tool.status
+    };
+    let expandable = !tool.detail.trim().is_empty() || !tool.output.trim().is_empty();
+    let (icon, color) = match status {
+        ToolStatus::Running => ("●", theme::ACCENT),
+        ToolStatus::Done => ("✓", theme::OPEN),
+        ToolStatus::Error => ("✕", theme::ERROR),
+        ToolStatus::Cancelled => ("–", theme::TEXT_DIM),
+    };
+    let framed = !matches!(tool.name.as_str(), "read" | "grep" | "glob" | "find");
+    let target = tool.target.trim();
+
+    let mut head = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(12.))
+                .text_size(px(11.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(color))
+                .child(icon),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if status == ToolStatus::Cancelled {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::TEXT
+                }))
+                .child(tool_label(&tool.name)),
+        );
+    if !target.is_empty() {
+        head = head.child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .font_family("Consolas")
+                .text_size(px(11.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(target.to_string()),
+        );
+    } else {
+        head = head.child(div().flex_1());
+    }
+    match status {
+        ToolStatus::Running => {
+            head = head.child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::ACCENT))
+                    .child("运行中…"),
+            );
+        }
+        ToolStatus::Cancelled => {
+            head = head.child(
+                div()
+                    .flex_none()
+                    .text_size(px(10.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child("已取消"),
+            );
+        }
+        _ => {
+            if let Some(ms) = tool.duration_ms {
+                head = head.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(format_tool_duration(ms)),
+                );
+            }
+        }
+    }
+    if expandable {
+        head = head.child(
+            div()
+                .flex_none()
+                .text_size(px(10.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(if expanded { "▾" } else { "▸" }),
+        );
+    }
+
+    let mut body = div()
+        .w_full()
+        .min_w(px(0.))
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(head);
+    let summary = tool.summary.trim();
+    if status == ToolStatus::Error && !summary.is_empty() {
+        body = body.child(
+            div()
+                .pl(px(19.))
+                .min_w(px(0.))
+                .text_size(px(11.))
+                .line_height(px(17.))
+                .text_color(rgb(theme::ERROR))
+                .child(summary.to_string()),
+        );
+    } else if status == ToolStatus::Done && !summary.is_empty() && !expanded {
+        body = body.child(
+            div()
+                .pl(px(19.))
+                .min_w(px(0.))
+                .truncate()
+                .text_size(px(10.5))
+                .line_height(px(16.))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(summary.to_string()),
+        );
+    }
+    if expanded {
+        if !tool.intent.trim().is_empty() {
+            body = body.child(
+                div()
+                    .pl(px(19.))
+                    .text_size(px(10.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!("意图：{}", tool.intent.trim())),
+            );
+        }
+        if !tool.detail.trim().is_empty() {
+            body = body.child(
+                div()
                     .w_full()
                     .min_w(px(0.))
-                    .font_family("Consolas")
-                    .text_size(px(11.))
-                    .line_height(px(17.))
-                    .text_color(rgb(color))
-                    .child(event.text.clone());
-                if event.tone == SessionTone::Tool {
-                    line.truncate()
-                } else {
-                    line
-                }
+                    .pl(px(19.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(section_label("参数"))
+                    .child(code_block(&tool.detail, theme::TEXT)),
+            );
+        }
+        if !tool.output.trim().is_empty() {
+            let output_color = if status == ToolStatus::Error {
+                theme::ERROR
+            } else {
+                theme::TEXT_MUTED
+            };
+            body = body.child(
+                div()
+                    .w_full()
+                    .min_w(px(0.))
+                    .pl(px(19.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(section_label("输出"))
+                    .child(code_block(&tool.output, output_color)),
+            );
+        }
+    }
+
+    let card: Div = if framed {
+        let border = if status == ToolStatus::Error {
+            rgba((theme::ERROR << 8) | 0x55)
+        } else {
+            rgb(theme::BORDER_SOFT)
+        };
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(6.))
+            .bg(rgb(theme::CARD))
+            .border_1()
+            .border_color(border)
+            .child(body)
+    } else {
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_col()
+            .px(px(4.))
+            .py(px(3.))
+            .child(body)
+    };
+
+    if expandable {
+        let toggle_key = item_key.to_string();
+        let toggle_run = run_key.clone();
+        div()
+            .id(format!("session-toggle-{item_key}"))
+            .w_full()
+            .min_w(px(0.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(theme::HOVER)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_session_item(toggle_run.clone(), toggle_key.clone(), cx)
+            }))
+            .child(card)
+            .into_any_element()
+    } else {
+        card.into_any_element()
+    }
+}
+
+fn render_usage_item(usage: &UsageInfo) -> AnyElement {
+    let mut parts: Vec<String> = Vec::new();
+    if !usage.model.trim().is_empty() {
+        parts.push(usage.model.trim().to_string());
+    }
+    if usage.input > 0 || usage.output > 0 {
+        parts.push(format!(
+            "输入 {} · 输出 {}",
+            format_tokens(usage.input),
+            format_tokens(usage.output)
+        ));
+    }
+    if usage.cache_read > 0 {
+        parts.push(format!("缓存读 {}", format_tokens(usage.cache_read)));
+    }
+    if usage.cost > 0.0 {
+        parts.push(format!("${:.4}", usage.cost));
+    }
+    if let Some(ms) = usage.duration_ms.filter(|ms| *ms > 0) {
+        let mut text = format_tool_duration(ms);
+        if usage.output > 0 {
+            let rate = usage.output as f64 / (ms as f64 / 1_000.0);
+            if rate.is_finite() && rate > 0.0 {
+                text.push_str(&format!(" · {:.1} tok/s", rate));
             }
-            SessionItem::Markdown(text) => render_markdown(text, id_counter, 12.0, 19.0),
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        return div().into_any_element();
+    }
+    div()
+        .w_full()
+        .flex()
+        .justify_end()
+        .pt(px(2.))
+        .text_size(px(10.))
+        .line_height(px(15.))
+        .text_color(rgb(theme::TEXT_DIM))
+        .child(parts.join(" · "))
+        .into_any_element()
+}
+
+/// Render parsed session items into stacked rows.
+pub(super) fn render_session_items(
+    items: &[SessionItem],
+    id_counter: &mut u64,
+    expanded: &HashSet<String>,
+    run_active: bool,
+    cx: &mut Context<OopsHelper>,
+    run_key: &(String, IssueNumber),
+) -> Vec<AnyElement> {
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| match item {
+            SessionItem::Event(event) => render_session_event(event),
+            SessionItem::Markdown(text) => render_markdown(text, id_counter, 12.0, 19.0)
+                .into_any_element(),
+            SessionItem::Thinking(thinking) => {
+                let item_key = format!("think:{index}");
+                let is_expanded = expanded.contains(&item_key);
+                render_thinking_item(thinking, &item_key, is_expanded, cx, run_key)
+            }
+            SessionItem::Tool(tool) => {
+                let item_key = format!("tool:{}", tool.id);
+                let is_expanded = expanded.contains(&item_key);
+                render_tool_item(tool, &item_key, is_expanded, run_active, cx, run_key)
+            }
+            SessionItem::Usage(usage) => render_usage_item(usage),
         })
         .collect()
 }
@@ -629,6 +1430,20 @@ mod tests {
         );
     }
 
+    fn legacy_tool(id: &str, name: &str, target: &str, status: ToolStatus) -> SessionItem {
+        SessionItem::Tool(ToolCallView {
+            id: id.into(),
+            name: name.into(),
+            target: target.into(),
+            detail: String::new(),
+            intent: String::new(),
+            status,
+            duration_ms: None,
+            summary: String::new(),
+            output: String::new(),
+        })
+    }
+
     #[test]
     fn session_output_classifies_events_and_groups_markdown() {
         let output = "\
@@ -651,19 +1466,9 @@ mod tests {
                     text: "[RPC] omp 已就绪".into(),
                     tone: SessionTone::Info
                 }),
-                SessionItem::Event(SessionEvent {
-                    text: "[工具] bash · cargo test".into(),
-                    tone: SessionTone::Tool
-                }),
-                SessionItem::Event(SessionEvent {
-                    text: "[工具完成] bash".into(),
-                    tone: SessionTone::Muted
-                }),
+                legacy_tool("legacy-0", "bash", "cargo test", ToolStatus::Done),
                 SessionItem::Markdown("**第一段**\n\n第二段".into()),
-                SessionItem::Event(SessionEvent {
-                    text: "[工具失败] edit".into(),
-                    tone: SessionTone::Error
-                }),
+                legacy_tool("legacy-1", "edit", "", ToolStatus::Error),
                 SessionItem::Event(SessionEvent {
                     text: "[完成] omp 修复结束".into(),
                     tone: SessionTone::Success
@@ -673,6 +1478,97 @@ mod tests {
                     tone: SessionTone::Muted
                 }),
             ]
+        );
+    }
+
+    #[test]
+    fn session_output_parses_structured_tools_thinking_and_usage() {
+        let start = serde_json::json!({
+            "id": "call_1",
+            "name": "bash",
+            "target": "cargo test",
+            "detail": "cargo test",
+            "intent": "run tests"
+        });
+        let end = serde_json::json!({
+            "id": "call_1",
+            "name": "bash",
+            "is_error": false,
+            "duration_ms": 1234,
+            "summary": "all passed",
+            "output": "all passed\n2 tests"
+        });
+        let failed = serde_json::json!({
+            "id": "call_2",
+            "name": "edit",
+            "is_error": true,
+            "duration_ms": 12,
+            "summary": "old text not found",
+            "output": "old text not found"
+        });
+        let think = serde_json::json!({"text": "先看代码", "duration_ms": 800});
+        let usage = serde_json::json!({
+            "model": "claude-sonnet",
+            "input": 100,
+            "output": 20,
+            "cache_read": 50,
+            "cache_write": 5,
+            "total": 175,
+            "cost": 0.0123,
+            "duration_ms": 1500
+        });
+        let output = format!(
+            "[工具开始] {start}\n[思考] {think}\n[工具结束] {end}\n[工具结束] {failed}\n[用量] {usage}\n最终答案"
+        );
+        let transcript = parse_session_output(&output, MAX_SESSION_LINES);
+        assert_eq!(transcript.items.len(), 5);
+        match &transcript.items[0] {
+            SessionItem::Tool(tool) => {
+                assert_eq!(tool.id, "call_1");
+                assert_eq!(tool.name, "bash");
+                assert_eq!(tool.target, "cargo test");
+                assert_eq!(tool.detail, "cargo test");
+                assert_eq!(tool.intent, "run tests");
+                assert_eq!(tool.status, ToolStatus::Done);
+                assert_eq!(tool.duration_ms, Some(1234));
+                assert_eq!(tool.summary, "all passed");
+                assert_eq!(tool.output, "all passed\n2 tests");
+            }
+            other => panic!("expected tool, got {other:?}"),
+        }
+        assert_eq!(
+            transcript.items[1],
+            SessionItem::Thinking(ThinkingBlock {
+                text: "先看代码".into(),
+                duration_ms: Some(800),
+            })
+        );
+        match &transcript.items[2] {
+            SessionItem::Tool(tool) => {
+                assert_eq!(tool.id, "call_2");
+                assert_eq!(tool.name, "edit");
+                assert_eq!(tool.status, ToolStatus::Error);
+                assert_eq!(tool.duration_ms, Some(12));
+                assert_eq!(tool.summary, "old text not found");
+            }
+            other => panic!("expected failed tool, got {other:?}"),
+        }
+        match &transcript.items[3] {
+            SessionItem::Usage(usage) => {
+                assert_eq!(usage.model, "claude-sonnet");
+                assert_eq!(usage.input, 100);
+                assert_eq!(usage.output, 20);
+                assert_eq!(usage.cache_read, 50);
+                assert_eq!(usage.cache_write, 5);
+                assert_eq!(usage.total, 175);
+                assert!((usage.cost - 0.0123).abs() < 1e-9);
+                assert_eq!(usage.duration_ms, Some(1500));
+            }
+            other => panic!("expected usage, got {other:?}"),
+        }
+        assert_eq!(
+            transcript.items[4],
+            SessionItem::Markdown("最终答案".into())
         );
     }
 
@@ -697,7 +1593,7 @@ mod tests {
     fn strip_trailing_answer_removes_duplicate_summary() {
         let mut items = vec![
             SessionItem::Event(SessionEvent {
-                text: "[工具完成] bash".into(),
+                text: "[omp info] notice".into(),
                 tone: SessionTone::Muted,
             }),
             SessionItem::Markdown("**问题原因**：A".into()),
@@ -711,7 +1607,7 @@ mod tests {
             items,
             vec![
                 SessionItem::Event(SessionEvent {
-                    text: "[工具完成] bash".into(),
+                    text: "[omp info] notice".into(),
                     tone: SessionTone::Muted,
                 }),
                 SessionItem::Event(SessionEvent {

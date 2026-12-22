@@ -179,6 +179,7 @@ fn rpc_text_and_tool_events_are_rendered() {
         &cancelled,
         &frame(serde_json::json!({
             "type": "tool_execution_start",
+            "toolCallId": "call_1",
             "toolName": "bash",
             "args": {"command": "cargo test"}
         })),
@@ -189,14 +190,36 @@ fn rpc_text_and_tool_events_are_rendered() {
         &cancelled,
         &frame(serde_json::json!({
             "type": "tool_execution_end",
+            "toolCallId": "call_1",
             "toolName": "bash",
-            "isError": false
+            "isError": false,
+            "result": {"content": [{"type": "text", "text": "ok"}]}
         })),
     );
     let output = shared.snapshot().output;
     assert!(output.contains("你好"));
-    assert!(output.contains("[工具] bash · cargo test"));
-    assert!(output.contains("[工具完成] bash"));
+    let start_line = output
+        .lines()
+        .find(|line| line.starts_with("[工具开始] "))
+        .expect("tool start line");
+    let start: Value =
+        serde_json::from_str(start_line.strip_prefix("[工具开始] ").unwrap()).unwrap();
+    assert_eq!(start["id"], "call_1");
+    assert_eq!(start["name"], "bash");
+    assert_eq!(start["target"], "cargo test");
+    assert_eq!(start["detail"], "cargo test");
+    let end_line = output
+        .lines()
+        .find(|line| line.starts_with("[工具结束] "))
+        .expect("tool end line");
+    let end: Value =
+        serde_json::from_str(end_line.strip_prefix("[工具结束] ").unwrap()).unwrap();
+    assert_eq!(end["id"], "call_1");
+    assert_eq!(end["name"], "bash");
+    assert_eq!(end["is_error"], false);
+    assert_eq!(end["summary"], "ok");
+    assert_eq!(end["output"], "ok");
+    assert!(end.get("duration_ms").is_some());
 }
 
 #[test]
@@ -225,9 +248,165 @@ fn rpc_tool_summary_uses_readable_args() {
         })),
     );
     let output = shared.snapshot().output;
-    assert!(output.contains("[工具] edit · src/publish/mod.rs"), "{output}");
-    assert!(output.contains("[工具] grep · build_comment · src"), "{output}");
-    assert!(!output.contains("@@:find"), "{output}");
+    let starts: Vec<Value> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("[工具开始] "))
+        .map(|json| serde_json::from_str(json).unwrap())
+        .collect();
+    assert_eq!(starts.len(), 2, "{output}");
+    assert_eq!(starts[0]["name"], "edit");
+    assert_eq!(starts[0]["target"], "src/publish/mod.rs");
+    assert!(starts[0]["detail"].as_str().unwrap().contains("@@:find"));
+    assert_eq!(starts[1]["name"], "grep");
+    assert_eq!(starts[1]["target"], "build_comment · src");
+}
+
+#[test]
+fn rpc_tool_error_result_is_captured() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_start",
+            "toolCallId": "call_2",
+            "toolName": "edit",
+            "args": {"path": "src/lib.rs", "input": "@@:find\nold\n@@:rep\nnew"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "tool_execution_end",
+            "toolCallId": "call_2",
+            "toolName": "edit",
+            "isError": true,
+            "result": {"content": [{"type": "text", "text": "old text not found\nline 2"}]}
+        })),
+    );
+    let output = shared.snapshot().output;
+    let start_line = output
+        .lines()
+        .find(|line| line.starts_with("[工具开始] "))
+        .unwrap();
+    let start: Value =
+        serde_json::from_str(start_line.strip_prefix("[工具开始] ").unwrap()).unwrap();
+    assert_eq!(start["target"], "src/lib.rs");
+    assert!(start["detail"].as_str().unwrap().contains("@@:find"));
+    let end_line = output
+        .lines()
+        .find(|line| line.starts_with("[工具结束] "))
+        .unwrap();
+    let end: Value =
+        serde_json::from_str(end_line.strip_prefix("[工具结束] ").unwrap()).unwrap();
+    assert_eq!(end["is_error"], true);
+    assert_eq!(end["summary"], "old text not found");
+    assert_eq!(end["output"], "old text not found\nline 2");
+}
+
+#[test]
+fn rpc_thinking_and_usage_events_are_emitted() {
+    let shared = RunShared::new(RunStatus::Running, None, None);
+    let stdin = Arc::new(Mutex::new(None));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({"type": "message_start"})),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_start"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_delta", "delta": "先看"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_delta", "delta": "代码"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_update",
+            "assistantMessageEvent": {"type": "thinking_end", "content": "先看代码"}
+        })),
+    );
+    handle_frame(
+        &shared,
+        &stdin,
+        &cancelled,
+        &frame(serde_json::json!({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet",
+                "content": [
+                    {"type": "thinking", "thinking": "先看代码"},
+                    {"type": "text", "text": "完成"}
+                ],
+                "usage": {
+                    "input": 100,
+                    "output": 20,
+                    "cacheRead": 50,
+                    "cacheWrite": 5,
+                    "totalTokens": 175,
+                    "cost": {"total": 0.0123}
+                },
+                "duration": 1500
+            }
+        })),
+    );
+    let output = shared.snapshot().output;
+    let think_lines: Vec<&str> = output
+        .lines()
+        .filter(|line| line.starts_with("[思考] "))
+        .collect();
+    assert_eq!(think_lines.len(), 1, "{output}");
+    let thinking: Value =
+        serde_json::from_str(think_lines[0].strip_prefix("[思考] ").unwrap()).unwrap();
+    assert_eq!(thinking["text"], "先看代码");
+    assert!(thinking.get("duration_ms").is_some());
+
+    let usage_line = output
+        .lines()
+        .find(|line| line.starts_with("[用量] "))
+        .expect("usage line");
+    let usage: Value =
+        serde_json::from_str(usage_line.strip_prefix("[用量] ").unwrap()).unwrap();
+    assert_eq!(usage["model"], "claude-sonnet");
+    assert_eq!(usage["input"], 100);
+    assert_eq!(usage["output"], 20);
+    assert_eq!(usage["cache_read"], 50);
+    assert_eq!(usage["cache_write"], 5);
+    assert_eq!(usage["total"], 175);
+    assert!((usage["cost"].as_f64().unwrap() - 0.0123).abs() < 1e-9);
+    assert_eq!(usage["duration_ms"], 1500);
+    assert_eq!(shared.snapshot().final_answer, "完成");
 }
 
 #[test]
