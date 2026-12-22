@@ -201,7 +201,6 @@ impl OopsHelper {
 
     pub(super) fn render_main(&self, cx: &mut Context<Self>) -> Div {
         let selected = self.selected_issue();
-        let visible_count = self.visible_issues(cx).len();
         let total = self.total_issue_count();
         let error_message = self
             .error
@@ -234,33 +233,33 @@ impl OopsHelper {
             .bg(rgb(theme::FRAME))
             .child(self.render_top_bar(selected, cx))
             .child(div().flex_1().min_h(px(0.)).flex().flex_col().child(content))
-            .child(self.render_status_bar(visible_count))
     }
 }
 
 impl Render for OopsHelper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let maximized = window.is_maximized();
+        let visible_count = self.visible_issues(cx).len();
         div()
             .relative()
             .size_full()
             .flex()
-            .flex_row()
+            .flex_col()
             .bg(rgb(theme::FRAME))
             .text_color(rgb(theme::TEXT))
             .text_size(px(13.))
-            .child(self.render_sidebar(cx))
+            .child(self.render_titlebar(maximized, cx))
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(0.))
                     .min_h(px(0.))
-                    .h_full()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .child(self.render_titlebar(maximized, cx))
+                    .flex_row()
+                    .child(self.render_sidebar(cx))
                     .child(self.render_main(cx)),
             )
+            .child(self.render_status_bar(visible_count))
             .when(self.settings_open, |element| {
                 element.child(self.render_settings(cx))
             })

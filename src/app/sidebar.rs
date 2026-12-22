@@ -665,7 +665,6 @@ impl OopsHelper {
 
         div()
             .w(px(330.))
-            .h_full()
             .flex_none()
             .flex()
             .flex_col()
