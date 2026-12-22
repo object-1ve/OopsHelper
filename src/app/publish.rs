@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use gpui::{Context, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 
+use super::token;
 use super::widgets::now_hms;
 use super::{OopsHelper, PublishAction, PublishConfirm, RunEntry};
 use crate::forge::{self, CommentInfo, IssueNumber, Platform};
@@ -34,17 +35,19 @@ impl OopsHelper {
             .first()
             .map(|(repo, _)| Platform::from_repo(repo))
             .unwrap_or(Platform::GitHub);
-        let message = format!(
-            "操作需要 {} Token：请在右上角设置中填写 {} Token 或设置 {} 环境变量。",
-            platform.label(),
-            platform.label(),
-            platform.token_env()
-        );
+        let message = token::token_required_message(platform, "操作");
         for key in keys {
             if let Some(entry) = self.runs.get_mut(key) {
                 entry.publish_error = Some(message.clone());
             }
         }
+    }
+
+    /// True when a token is already available or can be retrieved from the
+    /// platform CLI (e.g. `gh auth token`) inside the background task.
+    fn has_token_or_cli(&self, repo: &str) -> bool {
+        self.current_token_for(repo).is_some()
+            || token::supports_cli(Platform::from_repo(repo))
     }
 
     pub(super) fn begin_publish(&mut self, number: IssueNumber, close: bool, cx: &mut Context<Self>) {
@@ -55,7 +58,7 @@ impl OopsHelper {
         if !Self::run_publishable(entry) {
             return;
         }
-        if self.current_token_for(&self.repo).is_none() {
+        if !self.has_token_or_cli(&self.repo) {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
@@ -77,7 +80,7 @@ impl OopsHelper {
         if entry.publishing || entry.closed_at.is_some() {
             return;
         }
-        if self.current_token_for(&self.repo).is_none() {
+        if !self.has_token_or_cli(&self.repo) {
             self.publish_token_missing(&[key]);
             cx.notify();
             return;
@@ -170,7 +173,7 @@ impl OopsHelper {
         if numbers.is_empty() {
             return;
         }
-        if self.current_token_for(&self.repo).is_none() {
+        if !self.has_token_or_cli(&self.repo) {
             let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
                 .map(|number| (self.repo.clone(), number.clone()))
@@ -193,7 +196,7 @@ impl OopsHelper {
         if numbers.is_empty() {
             return;
         }
-        if self.current_token_for(&self.repo).is_none() {
+        if !self.has_token_or_cli(&self.repo) {
             let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
                 .map(|number| (self.repo.clone(), number.clone()))
@@ -417,7 +420,9 @@ impl OopsHelper {
         auto_release: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(token) = self.current_token_for(&repo) else {
+        let platform = Platform::from_repo(&repo);
+        let token = self.current_token_for(&repo);
+        if token.is_none() && !token::supports_cli(platform) {
             let keys: Vec<(String, IssueNumber)> = numbers
                 .iter()
                 .map(|number| (repo.clone(), number.clone()))
@@ -426,12 +431,8 @@ impl OopsHelper {
             if auto_release {
                 self.auto_release_in_flight = false;
                 self.auto_release_last_attempt = Some(std::time::Instant::now());
-                self.auto_release_error = Some(format!(
-                    "自动发版需要 {} Token：请在设置中填写 {} Token 或设置 {} 环境变量。",
-                    Platform::from_repo(&repo).label(),
-                    Platform::from_repo(&repo).label(),
-                    Platform::from_repo(&repo).token_env()
-                ));
+                self.auto_release_error =
+                    Some(token::token_required_message(platform, "自动发版"));
             }
             cx.notify();
             return false;
@@ -477,26 +478,43 @@ impl OopsHelper {
             .map(|(number, _, _)| number.clone())
             .collect();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, refreshed) = cx
                 .background_spawn(async move {
-                    let items: Vec<PublishItem<'_>> = batch_items
-                        .iter()
-                        .map(|(number, answer, existing)| PublishItem {
-                            number: number.clone(),
-                            final_answer: answer,
-                            existing_comment_id: *existing,
-                        })
-                        .collect();
-                    publish::publish_batch(&PublishBatchRequest {
-                        repo: &repo_bg,
-                        repo_dir: &repo_dir,
-                        items,
-                        token: &token,
-                        close_issues: close,
-                    })
+                    token::with_token_refresh(
+                        platform,
+                        token,
+                        token::cli_token,
+                        |token| {
+                            let Some(token) = token else {
+                                return Err(publish::PublishBatchError {
+                                    progress: Default::default(),
+                                    message: token::missing_token_message(platform),
+                                });
+                            };
+                            let items: Vec<PublishItem<'_>> = batch_items
+                                .iter()
+                                .map(|(number, answer, existing)| PublishItem {
+                                    number: number.clone(),
+                                    final_answer: answer,
+                                    existing_comment_id: *existing,
+                                })
+                                .collect();
+                            publish::publish_batch(&PublishBatchRequest {
+                                repo: &repo_bg,
+                                repo_dir: &repo_dir,
+                                items,
+                                token,
+                                close_issues: close,
+                            })
+                        },
+                        |err| err.message.as_str(),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                if let Some(token) = refreshed {
+                    this.auto_tokens.insert(platform, token);
+                }
                 let released_tag = match &result {
                     Ok(outcome) => Some(outcome.tag.clone()),
                     Err(err) => err.progress.tag.clone(),
@@ -593,18 +611,20 @@ impl OopsHelper {
         };
         let repo = confirm.repo.clone();
         let numbers = confirm.numbers.clone();
-        let Some(token) = self.current_token_for(&repo) else {
-            let keys: Vec<(String, IssueNumber)> = numbers
-                .iter()
-                .map(|number| (repo.clone(), number.clone()))
-                .collect();
-            self.publish_token_missing(&keys);
-            cx.notify();
-            return;
-        };
+        let platform = Platform::from_repo(&repo);
+        let token = self.current_token_for(&repo);
 
         match confirm.action {
             PublishAction::CloseOnly => {
+                if token.is_none() && !token::supports_cli(platform) {
+                    let keys: Vec<(String, IssueNumber)> = numbers
+                        .iter()
+                        .map(|number| (repo.clone(), number.clone()))
+                        .collect();
+                    self.publish_token_missing(&keys);
+                    cx.notify();
+                    return;
+                }
                 let mut targets = Vec::new();
                 for number in &numbers {
                     let key = (repo.clone(), number.clone());
@@ -629,20 +649,37 @@ impl OopsHelper {
                 cx.notify();
                 let repo_bg = repo.clone();
                 cx.spawn(async move |this, cx| {
-                    let results = cx
+                    let (results, refreshed) = cx
                         .background_spawn(async move {
-                            targets
-                                .iter()
-                                .map(|number| {
-                                    (
-                                        number.clone(),
-                                        forge::close_issue(&repo_bg, number, &token),
-                                    )
-                                })
-                                .collect::<Vec<_>>()
+                            let mut token = token;
+                            let mut refreshed = None;
+                            let mut results = Vec::new();
+                            for number in &targets {
+                                let (result, fresh) = token::with_token_refresh(
+                                    platform,
+                                    token.clone(),
+                                    token::cli_token,
+                                    |token| match token {
+                                        Some(token) => {
+                                            forge::close_issue(&repo_bg, number, token)
+                                        }
+                                        None => Err(token::missing_token_message(platform)),
+                                    },
+                                    |err| err.as_str(),
+                                );
+                                if fresh.is_some() {
+                                    token = fresh.clone();
+                                    refreshed = fresh;
+                                }
+                                results.push((number.clone(), result));
+                            }
+                            (results, refreshed)
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
+                        if let Some(token) = refreshed {
+                            this.auto_tokens.insert(platform, token);
+                        }
                         for (number, result) in results {
                             let key = (repo.clone(), number.clone());
                             if let Some(entry) = this.runs.get_mut(&key) {

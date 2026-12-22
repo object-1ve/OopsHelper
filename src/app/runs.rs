@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, Window};
 
 use super::persistence::{artifact_paths, validate_local_repo};
+use super::token;
 use super::{OopsHelper, RunEntry};
 use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::{self, RunControl, RunStatus};
@@ -275,7 +276,11 @@ impl OopsHelper {
         let program = self.omp_program.clone();
         while let Some(key) = self.queue.pop_front() {
             let platform = Platform::from_repo(&key.0);
-            let token = self.token_for_platform(platform);
+            let token = self.token_for_platform(platform).or_else(|| {
+                let token = token::cli_token(platform)?;
+                self.auto_tokens.insert(platform, token.clone());
+                Some(token)
+            });
             let prepared = {
                 let Some(entry) = self.runs.get_mut(&key) else {
                     continue;

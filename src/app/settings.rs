@@ -16,6 +16,7 @@ use super::release::{
     release_interval_remaining_secs, AUTO_RELEASE_COMMITS_MAX, AUTO_RELEASE_INTERVAL_MAX_SECS,
     AUTO_RELEASE_INTERVAL_MIN_SECS, AUTO_RELEASE_RETRY_SECS,
 };
+use super::token;
 use super::widgets::{field_label, format_duration};
 use super::{DEFAULT_REPO, OopsHelper};
 use crate::changelog;
@@ -332,6 +333,16 @@ impl OopsHelper {
                 continue;
             };
             let raw = input.read(cx).content().trim().to_string();
+            let previous = self
+                .saved_tokens
+                .get(&platform)
+                .cloned()
+                .unwrap_or_default();
+            if raw == previous {
+                continue;
+            }
+            // An explicit token change supersedes any CLI-fetched token.
+            self.auto_tokens.remove(&platform);
             if raw.is_empty() {
                 self.saved_tokens.remove(&platform);
             } else {
@@ -581,12 +592,20 @@ impl OopsHelper {
                 .text_size(px(11.))
                 .line_height(px(18.))
                 .text_color(rgb(theme::TEXT_DIM))
-                .child("Token 用于拉取 issue、发布回复、关闭 issue 和推送代码。各平台 Token 以明文保存在本机配置文件；留空时回退到对应环境变量。"),
+                .child("Token 用于拉取 issue、发布回复、关闭 issue 和推送代码。各平台 Token 以明文保存在本机配置文件；留空时回退到对应环境变量，GitHub 还会自动尝试执行 gh auth token 获取，过期或失效时自动重新获取。"),
         );
         for platform in Platform::ALL {
             let env_name = platform.token_env();
-            let env_hint = if self.env_tokens.contains_key(&platform) {
+            let cli_hint = token::cli_hint(platform);
+            let env_hint = if self.auto_tokens.contains_key(&platform) {
+                format!(
+                    "已通过 {} 自动获取 Token；过期或失效时会自动重新获取。",
+                    cli_hint.unwrap_or("CLI")
+                )
+            } else if self.env_tokens.contains_key(&platform) {
                 format!("已检测到环境变量 {env_name}；此处留空时使用环境变量。")
+            } else if let Some(cli) = cli_hint {
+                format!("留空时回退到环境变量 {env_name}；未设置时自动执行 {cli} 获取，过期后自动刷新。")
             } else {
                 format!("留空时回退到环境变量 {env_name}。")
             };

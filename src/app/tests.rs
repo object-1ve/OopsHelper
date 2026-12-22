@@ -10,6 +10,7 @@ use super::release::{
     AUTO_RELEASE_INTERVAL_MIN_SECS,
 };
 use super::sidebar::issue_status_hints;
+use super::token;
 use super::widgets::{
     format_duration, format_duration_compact, issue_matches, readable_label_color, short_date,
 };
@@ -318,6 +319,136 @@ fn token_prefers_settings_then_env() {
     );
     assert_eq!(resolve_token(None, Some("env")), Some("env".into()));
     assert_eq!(resolve_token(None, None), None);
+}
+
+#[test]
+fn token_auto_overrides_saved_and_env() {
+    assert_eq!(
+        token::resolve_effective_token(Some(" auto "), Some("saved"), Some("env")),
+        Some("auto".into())
+    );
+    assert_eq!(
+        token::resolve_effective_token(Some("   "), Some(" saved "), Some("env")),
+        Some("saved".into())
+    );
+    assert_eq!(
+        token::resolve_effective_token(None, None, Some(" env ")),
+        Some("env".into())
+    );
+    assert_eq!(token::resolve_effective_token(None, None, None), None);
+}
+
+#[test]
+fn auth_errors_are_detected_but_other_errors_are_not() {
+    assert!(token::is_auth_error("GitHub API 401：Bad credentials"));
+    assert!(token::is_auth_error("GitLab API 401：Unauthorized"));
+    assert!(token::is_auth_error(
+        "git push 失败：fatal: Authentication failed for 'https://github.com/o/r.git'"
+    ));
+    assert!(token::is_auth_error("remote: Invalid username or token."));
+    assert!(token::is_auth_error("remote: HTTP Basic: Access denied"));
+    assert!(token::is_auth_error(
+        "remote: Permission to o/r.git denied to alice."
+    ));
+    assert!(!token::is_auth_error(
+        "GitHub API 403：API rate limit exceeded"
+    ));
+    assert!(!token::is_auth_error("GitHub API 404：Not Found"));
+    assert!(!token::is_auth_error("网络请求失败：timed out"));
+}
+
+#[test]
+fn cli_token_commands_are_platform_specific() {
+    assert_eq!(token::cli_hint(Platform::GitHub), Some("gh auth token"));
+    assert_eq!(token::cli_hint(Platform::GitLab), None);
+    assert_eq!(token::cli_hint(Platform::Gitee), None);
+    assert!(token::supports_cli(Platform::GitHub));
+    assert!(!token::supports_cli(Platform::GitLab));
+    assert!(!token::supports_cli(Platform::Gitee));
+}
+
+#[test]
+fn token_refresh_retries_once_with_fresh_cli_token() {
+    let mut seen = Vec::new();
+    let mut cli_calls = 0;
+    let (result, refreshed) = token::with_token_refresh::<(), String>(
+        Platform::GitHub,
+        Some("stale".into()),
+        |_| {
+            cli_calls += 1;
+            Some("fresh".into())
+        },
+        |tok| {
+            seen.push(tok.map(str::to_string));
+            if tok == Some("fresh") {
+                Ok(())
+            } else {
+                Err("GitHub API 401：Bad credentials".into())
+            }
+        },
+        |err| err.as_str(),
+    );
+    assert!(result.is_ok());
+    assert_eq!(refreshed.as_deref(), Some("fresh"));
+    assert_eq!(cli_calls, 1);
+    assert_eq!(
+        seen,
+        vec![Some("stale".to_string()), Some("fresh".to_string())]
+    );
+}
+
+#[test]
+fn token_refresh_skips_retry_when_cli_returns_same_token() {
+    let mut attempts = 0;
+    let (result, refreshed) = token::with_token_refresh::<(), String>(
+        Platform::GitHub,
+        Some("stale".into()),
+        |_| Some("stale".into()),
+        |_| {
+            attempts += 1;
+            Err("GitHub API 401：Bad credentials".into())
+        },
+        |err| err.as_str(),
+    );
+    assert!(result.is_err());
+    assert_eq!(attempts, 1);
+    assert_eq!(refreshed, None);
+}
+
+#[test]
+fn token_refresh_uses_cli_when_no_token_configured() {
+    let mut seen = None;
+    let (result, refreshed) = token::with_token_refresh::<(), String>(
+        Platform::GitHub,
+        None,
+        |_| Some("cli".into()),
+        |tok| {
+            seen = tok.map(str::to_string);
+            Ok(())
+        },
+        |err| err.as_str(),
+    );
+    assert!(result.is_ok());
+    assert_eq!(seen.as_deref(), Some("cli"));
+    assert_eq!(refreshed.as_deref(), Some("cli"));
+}
+
+#[test]
+fn token_refresh_ignores_non_auth_errors() {
+    let mut cli_calls = 0;
+    let (result, refreshed) = token::with_token_refresh::<(), String>(
+        Platform::GitHub,
+        Some("tok".into()),
+        |_| {
+            cli_calls += 1;
+            Some("fresh".into())
+        },
+        |_| Err("GitHub API 404：Not Found".into()),
+        |err| err.as_str(),
+    );
+    assert!(result.is_err());
+    assert_eq!(cli_calls, 0);
+    assert_eq!(refreshed, None);
 }
 
 #[test]

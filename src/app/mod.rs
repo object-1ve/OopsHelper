@@ -29,6 +29,7 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 mod titlebar;
+mod token;
 mod update;
 mod widgets;
 
@@ -355,6 +356,9 @@ pub struct OopsHelper {
     settings_dir_inputs: HashMap<String, (Entity<TextInput>, Subscription)>,
     env_tokens: HashMap<Platform, String>,
     saved_tokens: HashMap<Platform, String>,
+    /// Tokens retrieved from the platform CLI (e.g. `gh auth token`), used when
+    /// no token is configured or after a configured token expires.
+    auto_tokens: HashMap<Platform, String>,
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_error: Option<String>,
@@ -543,6 +547,7 @@ impl OopsHelper {
             settings_dir_inputs: HashMap::new(),
             env_tokens,
             saved_tokens,
+            auto_tokens: HashMap::new(),
             settings_open: false,
             settings_tab: SettingsTab::default(),
             settings_error: None,
@@ -619,7 +624,8 @@ impl OopsHelper {
     }
 
     pub(super) fn token_for_platform(&self, platform: Platform) -> Option<String> {
-        resolve_token(
+        token::resolve_effective_token(
+            self.auto_tokens.get(&platform).map(String::as_str),
             self.saved_tokens.get(&platform).map(String::as_str),
             self.env_tokens.get(&platform).map(String::as_str),
         )
@@ -649,6 +655,7 @@ impl OopsHelper {
         }
 
         let state = self.state_filter.query().to_string();
+        let platform = Platform::from_repo(&repo);
         let token = self.current_token_for(&repo);
         let etag_key = (repo.clone(), state.clone());
 
@@ -704,22 +711,33 @@ impl OopsHelper {
 
         let repo_for_task = repo.clone();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, refreshed) = cx
                 .background_spawn(async move {
-                    forge::fetch_issues(
-                        &repo_for_task,
-                        &state,
-                        1,
-                        PAGE_SIZE,
-                        token.as_deref(),
-                        None,
-                        None,
+                    token::with_token_refresh(
+                        platform,
+                        token,
+                        token::cli_token,
+                        |token| {
+                            forge::fetch_issues(
+                                &repo_for_task,
+                                &state,
+                                1,
+                                PAGE_SIZE,
+                                token,
+                                None,
+                                None,
+                            )
+                        },
+                        |err| err.as_str(),
                     )
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
+                if let Some(token) = refreshed {
+                    this.auto_tokens.insert(platform, token);
+                }
                 match result {
                     Ok(data) => {
                         if let Some(etag) = data.etag.clone() {
@@ -763,6 +781,7 @@ impl OopsHelper {
             return;
         };
         let state = self.state_filter.query().to_string();
+        let platform = Platform::from_repo(&repo);
         let token = self.current_token_for(&repo);
         let next_page = self.page + 1;
 
@@ -771,22 +790,33 @@ impl OopsHelper {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let (result, refreshed) = cx
                 .background_spawn(async move {
-                    forge::fetch_issues(
-                        &repo,
-                        &state,
-                        next_page,
-                        PAGE_SIZE,
-                        token.as_deref(),
-                        None,
-                        None,
+                    token::with_token_refresh(
+                        platform,
+                        token,
+                        token::cli_token,
+                        |token| {
+                            forge::fetch_issues(
+                                &repo,
+                                &state,
+                                next_page,
+                                PAGE_SIZE,
+                                token,
+                                None,
+                                None,
+                            )
+                        },
+                        |err| err.as_str(),
                     )
                 })
                 .await;
 
             let _ = this.update(cx, |this, cx| {
                 this.loading_more = false;
+                if let Some(token) = refreshed {
+                    this.auto_tokens.insert(platform, token);
+                }
                 match result {
                     Ok(data) => {
                         this.has_more = data.has_more;

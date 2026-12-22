@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::Context;
 
+use super::token;
 use super::OopsHelper;
 use crate::forge::Platform;
 
@@ -202,14 +203,9 @@ impl OopsHelper {
         ) else {
             return;
         };
-        if self.current_token_for(&self.repo).is_none() {
-            let platform = Platform::from_repo(&self.repo);
-            let message = format!(
-                "自动发版需要 {} Token：请在设置中填写 {} Token 或设置 {} 环境变量。",
-                platform.label(),
-                platform.label(),
-                platform.token_env()
-            );
+        let platform = Platform::from_repo(&self.repo);
+        if self.current_token_for(&self.repo).is_none() && !token::supports_cli(platform) {
+            let message = token::token_required_message(platform, "自动发版");
             if self.auto_release_error.as_deref() != Some(message.as_str()) {
                 self.auto_release_error = Some(message);
                 cx.notify();

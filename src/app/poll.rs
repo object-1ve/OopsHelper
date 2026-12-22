@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context};
 
+use super::token;
 use super::widgets::now_hms;
 use super::{OopsHelper, PAGE_SIZE};
-use crate::forge::{self, FetchResult, Issue};
+use crate::forge::{self, FetchResult, Issue, Platform};
 
 /// Default poll cadence while the window is focused/active.
 pub(super) const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
@@ -187,25 +188,39 @@ impl OopsHelper {
                     continue;
                 };
                 let repo = request.repo.clone();
+                let platform = Platform::from_repo(&repo);
                 let state = request.state.clone();
                 let since = request.since.clone();
                 let etag = request.etag.clone();
                 let token = request.token.clone();
-                let result = cx
+                let (result, refreshed) = cx
                     .background_spawn(async move {
-                        forge::fetch_issues(
-                            &repo,
-                            &state,
-                            1,
-                            PAGE_SIZE,
-                            token.as_deref(),
-                            since.as_deref(),
-                            etag.as_deref(),
+                        token::with_token_refresh(
+                            platform,
+                            token,
+                            token::cli_token,
+                            |token| {
+                                forge::fetch_issues(
+                                    &repo,
+                                    &state,
+                                    1,
+                                    PAGE_SIZE,
+                                    token,
+                                    since.as_deref(),
+                                    etag.as_deref(),
+                                )
+                            },
+                            |err| err.as_str(),
                         )
                     })
                     .await;
                 if this
-                    .update(cx, |this, cx| this.finish_poll(request, result, cx))
+                    .update(cx, |this, cx| {
+                        if let Some(token) = refreshed {
+                            this.auto_tokens.insert(platform, token);
+                        }
+                        this.finish_poll(request, result, cx)
+                    })
                     .is_err()
                 {
                     break;
