@@ -1,16 +1,23 @@
 //! omp run queue: dispatch, auto-dispatch/resume, polling, stop, pause and
 //! graceful shutdown.
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Window};
+use gpui::{AppContext, Context, Window};
 
-use super::persistence::{artifact_paths, validate_local_repo};
+use super::persistence::{append_poll_log, artifact_paths, validate_local_repo};
+use super::poll::merge_poll_issues;
 use super::token;
-use super::{OopsHelper, RepoPathAction, RunEntry};
-use crate::forge::{Issue, IssueNumber, Platform};
+use super::{OopsHelper, RepoPathAction, RunEntry, StateFilter};
+use crate::forge::{self, Issue, IssueNumber, Platform};
 use crate::omp::{self, RunControl, RunStatus};
+
+/// Page size used when re-fetching open issues before the next auto-dispatch.
+const OPEN_REFRESH_PAGE_SIZE: u32 = 100;
+/// Safety cap for the open-issue refresh (10 × 100 issues).
+const OPEN_REFRESH_MAX_PAGES: u32 = 10;
 
 /// Runs that keep a persisted omp session and can be continued in place.
 pub(super) fn is_resumable(status: RunStatus) -> bool {
@@ -42,6 +49,70 @@ pub(super) fn pending_open_issues(
         .collect();
     candidates.sort_by(|a, b| a.number.cmp(&b.number));
     candidates
+}
+
+/// Drop queued runs whose issue is no longer open using fresh provider data.
+/// When `complete` is true, `fresh` is the complete open-issue list for `repo`,
+/// so queued issues missing from it are also treated as closed. Open queued
+/// entries are refreshed to the latest issue snapshot. Returns the number of
+/// removed queued runs.
+pub(super) fn prune_queued_runs(
+    runs: &mut HashMap<(String, IssueNumber), RunEntry>,
+    queue: &mut VecDeque<(String, IssueNumber)>,
+    repo: &str,
+    fresh: &[Issue],
+    complete: bool,
+) -> usize {
+    let fresh_by_number: HashMap<&IssueNumber, &Issue> =
+        fresh.iter().map(|issue| (&issue.number, issue)).collect();
+    let mut removed: Vec<(String, IssueNumber)> = Vec::new();
+    for ((run_repo, number), entry) in runs.iter_mut() {
+        if run_repo != repo || entry.status != RunStatus::Queued {
+            continue;
+        }
+        match fresh_by_number.get(number) {
+            Some(issue) if issue.state == "open" => {
+                entry.issue = (*issue).clone();
+            }
+            Some(_) => removed.push((run_repo.clone(), number.clone())),
+            None if complete => removed.push((run_repo.clone(), number.clone())),
+            None => {}
+        }
+    }
+    for key in &removed {
+        runs.remove(key);
+    }
+    if !removed.is_empty() {
+        queue.retain(|queued| !removed.contains(queued));
+    }
+    removed.len()
+}
+
+/// Fetch every open issue for `repo` (up to the safety cap). Returns the open
+/// issues and whether the list is complete.
+fn fetch_open_issues_all(repo: &str, token: Option<&str>) -> Result<(Vec<Issue>, bool), String> {
+    let mut issues = Vec::new();
+    let mut seen = HashSet::new();
+    for page in 1..=OPEN_REFRESH_MAX_PAGES {
+        let data = forge::fetch_issues(
+            repo,
+            "open",
+            page,
+            OPEN_REFRESH_PAGE_SIZE,
+            token,
+            None,
+            None,
+        )?;
+        for issue in data.issues {
+            if issue.state == "open" && seen.insert(issue.number.clone()) {
+                issues.push(issue);
+            }
+        }
+        if !data.has_more {
+            return Ok((issues, true));
+        }
+    }
+    Ok((issues, false))
 }
 
 impl OopsHelper {
@@ -239,6 +310,136 @@ impl OopsHelper {
         }
     }
 
+    /// Re-fetch open issues for every configured repo, drop queued issues that
+    /// were closed in the meantime, then dispatch the next queued run. With
+    /// auto-dispatch on, newly opened issues are queued as well.
+    fn dispatch_next_after_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.shutting_down
+            || self.repos.is_empty()
+            || (!self.auto_dispatch && self.queue.is_empty())
+        {
+            self.pump_queue(cx);
+            return;
+        }
+        if self.dispatch_refresh_in_flight {
+            return;
+        }
+        self.dispatch_refresh_in_flight = true;
+        let targets: Vec<(String, Platform, Option<String>)> = self
+            .repos
+            .iter()
+            .map(|repo| {
+                (
+                    repo.clone(),
+                    Platform::from_repo(repo),
+                    self.current_token_for(repo),
+                )
+            })
+            .collect();
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    targets
+                        .into_iter()
+                        .map(|(repo, platform, token)| {
+                            let (result, refreshed) = token::with_token_refresh(
+                                platform,
+                                token,
+                                token::cli_token,
+                                |token| fetch_open_issues_all(&repo, token),
+                                |err| err.as_str(),
+                            );
+                            (repo, platform, result, refreshed)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for (repo, platform, result, refreshed) in results {
+                    if let Some(token) = refreshed {
+                        this.auto_tokens.insert(platform, token);
+                    }
+                    match result {
+                        Ok((issues, complete)) => {
+                            let open = issues.len();
+                            let pruned = this.apply_dispatch_open_issues(&repo, issues, complete);
+                            append_poll_log(&format!(
+                                "[DISPATCH REFRESH] repo={repo} open={open} complete={complete} pruned={pruned}"
+                            ));
+                        }
+                        Err(err) => {
+                            let safe_err = err.replace(['\r', '\n'], " ");
+                            append_poll_log(&format!(
+                                "[DISPATCH REFRESH ERR] repo={repo} error=\"{safe_err}\""
+                            ));
+                        }
+                    }
+                }
+                this.dispatch_refresh_in_flight = false;
+                if this.shutting_down {
+                    cx.notify();
+                    return;
+                }
+                this.merge_persisted_issues();
+                this.ensure_selection();
+                this.ensure_selected_detail(cx);
+                if this.auto_dispatch {
+                    this.auto_dispatch_pending(cx);
+                }
+                this.persist_runs(true);
+                this.pump_queue(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Apply freshly fetched open issues for one repo to the queue and cache.
+    /// Returns the number of queued runs removed because their issue is closed.
+    fn apply_dispatch_open_issues(&mut self, repo: &str, issues: Vec<Issue>, complete: bool) -> usize {
+        let removed = prune_queued_runs(&mut self.runs, &mut self.queue, repo, &issues, complete);
+        match self.state_filter {
+            StateFilter::Open => {
+                if complete {
+                    let poll = self.repo_polls.entry(repo.to_string()).or_default();
+                    poll.issues = issues;
+                    poll.page = 1;
+                    poll.has_more = false;
+                    poll.loading = false;
+                    poll.loading_more = false;
+                    poll.generation = poll.generation.wrapping_add(1);
+                    poll.last_attempt = Some(Instant::now());
+                    self.poll_etags
+                        .remove(&(repo.to_string(), "open".to_string()));
+                } else if let Some(poll) = self.repo_polls.get_mut(repo) {
+                    merge_poll_issues(&mut poll.issues, issues, "open");
+                }
+            }
+            StateFilter::All => {
+                if complete {
+                    let open_numbers: HashSet<IssueNumber> =
+                        issues.iter().map(|issue| issue.number.clone()).collect();
+                    let poll = self.repo_polls.entry(repo.to_string()).or_default();
+                    for existing in &mut poll.issues {
+                        if existing.state == "open" && !open_numbers.contains(&existing.number) {
+                            existing.state = "closed".to_string();
+                        }
+                    }
+                    poll.loading = false;
+                    poll.loading_more = false;
+                    poll.generation = poll.generation.wrapping_add(1);
+                    poll.last_attempt = Some(Instant::now());
+                    self.poll_etags.remove(&(repo.to_string(), "all".to_string()));
+                }
+                if let Some(poll) = self.repo_polls.get_mut(repo) {
+                    merge_poll_issues(&mut poll.issues, issues, "all");
+                }
+            }
+            StateFilter::Closed => {}
+        }
+        removed
+    }
+
     pub(super) fn dispatch_issue(&mut self, key: (String, IssueNumber), cx: &mut Context<Self>) {
         let (repo, number) = key.clone();
         let issue = self
@@ -280,7 +481,7 @@ impl OopsHelper {
     }
 
     fn pump_queue(&mut self, cx: &mut Context<Self>) {
-        if self.active_run.is_some() || self.shutting_down {
+        if self.active_run.is_some() || self.shutting_down || self.dispatch_refresh_in_flight {
             return;
         }
         let program = self.omp_program.clone();
@@ -444,7 +645,7 @@ impl OopsHelper {
                             this.persist_runs(true);
                         } else {
                             this.persist_runs(true);
-                            this.pump_queue(cx);
+                            this.dispatch_next_after_refresh(cx);
                         }
                     } else if changed {
                         this.persist_runs(false);

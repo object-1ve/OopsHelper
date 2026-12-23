@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Context};
 
 use super::persistence::append_poll_log;
+use super::runs::prune_queued_runs;
 use super::token;
 use super::widgets::now_hms;
 use super::{OopsHelper, PAGE_SIZE};
@@ -460,6 +461,19 @@ impl OopsHelper {
                 let not_modified = data.not_modified;
                 let incoming = data.issues.len();
                 let has_more = data.has_more;
+                let complete_open =
+                    request.state == "open" && request.since.is_none() && !has_more;
+                let pruned = if not_modified {
+                    0
+                } else {
+                    prune_queued_runs(
+                        &mut self.runs,
+                        &mut self.queue,
+                        &request.repo,
+                        &data.issues,
+                        complete_open,
+                    )
+                };
                 if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
                     poll.failures = 0;
                     poll.error = None;
@@ -477,6 +491,9 @@ impl OopsHelper {
                 }
                 self.last_loaded = Some(now_hms());
                 if !not_modified {
+                    if pruned > 0 {
+                        self.persist_runs(true);
+                    }
                     self.merge_persisted_issues();
                     self.ensure_selection();
                     self.ensure_selected_detail(cx);

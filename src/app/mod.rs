@@ -54,6 +54,7 @@ use crate::updater;
 use self::persistence::{
     append_poll_log, load_config, load_persisted_runs, validate_local_repo,
 };
+use self::runs::prune_queued_runs;
 use self::poll::{clamp_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS};
 use self::release::{
     normalize_release_interval_secs, normalize_release_min_commits,
@@ -460,6 +461,9 @@ pub struct OopsHelper {
     poll_in_flight_repo: Option<String>,
     poll_etags: HashMap<(String, String), String>,
     repo_polls: HashMap<String, RepoPoll>,
+    /// True while open issues are being re-fetched before dispatching the next
+    /// queued run after a completed run.
+    dispatch_refresh_in_flight: bool,
     shutting_down: bool,
     allow_close: bool,
     window_handle: Option<AnyWindowHandle>,
@@ -659,6 +663,7 @@ impl OopsHelper {
             poll_in_flight_repo: None,
             poll_etags: HashMap::new(),
             repo_polls: HashMap::new(),
+            dispatch_refresh_in_flight: false,
             shutting_down: false,
             allow_close: false,
             window_handle: None,
@@ -942,6 +947,14 @@ impl OopsHelper {
                     Ok(data) => {
                         let incoming = data.issues.len();
                         let has_more = data.has_more;
+                        let complete_open = state == "open" && !has_more;
+                        let pruned = prune_queued_runs(
+                            &mut this.runs,
+                            &mut this.queue,
+                            &repo,
+                            &data.issues,
+                            complete_open,
+                        );
                         if let Some(etag) = data.etag.clone() {
                             this.poll_etags.insert((repo.clone(), state.clone()), etag);
                         }
@@ -951,6 +964,9 @@ impl OopsHelper {
                             poll.issues = data.issues;
                             poll.error = None;
                             poll.failures = 0;
+                        }
+                        if pruned > 0 {
+                            this.persist_runs(true);
                         }
                         this.merge_persisted_issues();
                         this.ensure_selection();

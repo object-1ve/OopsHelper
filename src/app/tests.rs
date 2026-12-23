@@ -816,6 +816,57 @@ fn pending_open_issues_filters_closed_and_existing_runs_and_sorts() {
 }
 
 #[test]
+fn prune_queued_runs_drops_closed_and_missing_issues() {
+    use super::runs::prune_queued_runs;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+
+    let key = |number: u64| ("o/r".to_string(), IssueNumber::from(number));
+    let mut runs = HashMap::new();
+    let mut queue = VecDeque::new();
+    for number in [1, 2, 3, 4] {
+        runs.insert(
+            key(number),
+            RunEntry::queued(
+                issue_with(number, "open", "2026-01-02T00:00:00Z"),
+                PathBuf::from("D:/repo"),
+            ),
+        );
+        queue.push_back(key(number));
+    }
+    // Paused runs are resumable sessions, not auto-dispatch candidates.
+    runs.get_mut(&key(4)).unwrap().status = RunStatus::Paused;
+    queue.retain(|queued| queued != &key(4));
+
+    // Incremental update: only #2 is explicitly reported closed.
+    let fresh = vec![
+        issue_with(2, "closed", "2026-01-03T00:00:00Z"),
+        issue_with(1, "open", "2026-01-03T00:00:00Z"),
+    ];
+    assert_eq!(
+        prune_queued_runs(&mut runs, &mut queue, "o/r", &fresh, false),
+        1
+    );
+    assert!(!runs.contains_key(&key(2)));
+    assert!(!queue.contains(&key(2)));
+    assert_eq!(
+        runs.get(&key(1)).unwrap().issue.updated_at,
+        "2026-01-03T00:00:00Z"
+    );
+
+    // Complete open list: #3 disappeared (closed), #1 stays, paused #4 untouched.
+    let complete = vec![issue_with(1, "open", "2026-01-04T00:00:00Z")];
+    assert_eq!(
+        prune_queued_runs(&mut runs, &mut queue, "o/r", &complete, true),
+        1
+    );
+    assert!(runs.contains_key(&key(1)));
+    assert!(!runs.contains_key(&key(3)));
+    assert!(runs.contains_key(&key(4)));
+    assert_eq!(queue, VecDeque::from([key(1)]));
+}
+
+#[test]
 fn auto_dispatch_queue_keeps_smaller_issue_ids_first() {
     use super::runs::enqueue_ordered;
     let mut queue = std::collections::VecDeque::new();
