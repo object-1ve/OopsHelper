@@ -318,6 +318,7 @@ impl OopsHelper {
                                 .child(meta_parts.join(" · ")),
                         );
                     }
+                    let session_scroll = entry.scroll.clone();
                     card = card.child(header).child(
                         div()
                             .id(format!("omp-session-scroll-{}", issue.number))
@@ -326,6 +327,25 @@ impl OopsHelper {
                             .overflow_y_scroll()
                             .track_scroll(&entry.scroll)
                             .scrollbar_width(px(8.))
+                            .on_scroll(cx.listener(
+                                move |_, event: &gpui::ScrollEvent, window, cx| {
+                                    // Keep wheel scrolling inside the transcript while it can
+                                    // still move; let the outer detail page take over at its limits.
+                                    let delta = event.delta.pixel_delta(window.line_height()).y;
+                                    let offset = session_scroll.offset().y;
+                                    let max_offset = session_scroll.max_offset().y;
+                                    let at_limit = if delta < px(0.) {
+                                        offset <= -max_offset
+                                    } else if delta > px(0.) {
+                                        offset >= px(0.)
+                                    } else {
+                                        true
+                                    };
+                                    if !at_limit {
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            ))
                             .p(px(10.))
                             .rounded(px(6.))
                             .bg(rgb(theme::FRAME))
