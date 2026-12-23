@@ -215,7 +215,7 @@ impl OopsHelper {
             } else {
                 self.render_empty(
                     "没有可显示的 Issue",
-                    "已配置的仓库当前没有 issue（PR 已过滤）；可在设置 → 仓库中添加仓库，或切换 Closed / All / 点击刷新。",
+                    "已配置的仓库当前没有 issue（PR 已过滤）；可在设置 → 仓库中添加仓库，或点击 Open / Closed / All 重新拉取。",
                 )
             }
         } else if let Some((repo, issue)) = selected {

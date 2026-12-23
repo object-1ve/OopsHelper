@@ -399,7 +399,6 @@ struct RepoPathPrompt {
 }
 
 pub struct OopsHelper {
-    repo_input: Entity<TextInput>,
     token_inputs: HashMap<Platform, Entity<TextInput>>,
     filter_input: Entity<TextInput>,
     /// Input inside the on-demand local repo path modal.
@@ -521,13 +520,6 @@ impl OopsHelper {
             }
         }
 
-        let repo_input = cx.new(|cx| {
-            TextInput::new(
-                "owner/repo 或仓库 URL，添加到统一列表",
-                "",
-                cx,
-            )
-        });
         let settings_repo_input = cx.new(|cx| {
             TextInput::new(
                 "github.com/owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo",
@@ -609,7 +601,6 @@ impl OopsHelper {
         }
 
         let mut this = Self {
-            repo_input,
             token_inputs,
             filter_input,
             repo_path_input,
@@ -834,31 +825,10 @@ impl OopsHelper {
         self.token_for_platform(Platform::from_repo(repo))
     }
 
-    /// Refresh every configured repo; a non-empty repo input first adds that
-    /// repo to the unified list.
+    /// Refresh every configured repo with the active state filter. Re-entrant:
+    /// each repo's generation increments so stale in-flight responses are
+    /// discarded.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.is_loading() {
-            return;
-        }
-
-        let raw_repo = self.repo_input.read(cx).content().trim().to_string();
-        if !raw_repo.is_empty() {
-            let Some(repo) = forge::normalize_repo(&raw_repo) else {
-                self.error = Some(
-                    "请输入合法仓库，例如 owner/repo、gitlab.com/owner/repo 或 gitee.com/owner/repo"
-                        .to_string(),
-                );
-                cx.notify();
-                return;
-            };
-            if !self.repos.contains(&repo) {
-                self.repos.push(repo.clone());
-                self.repo_polling.entry(repo).or_insert(true);
-            }
-            self.repo_input
-                .update(cx, |input, cx| input.set_content("", cx));
-        }
-
         self.error = None;
         self.dispatch_error = None;
         self.publish_confirm = None;
@@ -1091,9 +1061,6 @@ impl OopsHelper {
     }
 
     fn set_state_filter(&mut self, filter: StateFilter, cx: &mut Context<Self>) {
-        if self.state_filter == filter {
-            return;
-        }
         self.state_filter = filter;
         self.save_config(cx);
         self.refresh(cx);

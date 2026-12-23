@@ -1,4 +1,4 @@
-//! Left sidebar: repo input, filters, dispatch switches and issue list.
+//! Left sidebar: filters, dispatch switches and issue list.
 
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 
@@ -22,49 +22,7 @@ impl OopsHelper {
             format!("{} / {}", visible.len(), total)
         };
 
-        // Controls: repo input + fetch button, state filter, local filter.
-        let fetch_label = if loading { "拉取中…" } else { "拉取" };
-        let fetch_button = div()
-            .id("fetch-button")
-            .flex_none()
-            .w(px(68.))
-            .h(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(6.))
-            .bg(if loading {
-                rgb(theme::POPUP)
-            } else {
-                rgb(theme::ACCENT_FILL)
-            })
-            .text_size(px(12.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(if loading {
-                rgb(theme::TEXT_MUTED)
-            } else {
-                rgb(theme::ON_ACCENT)
-            })
-            .when(!loading, |element| {
-                element
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme::ACCENT_FILL_HOVER)))
-            })
-            .child(fetch_label)
-            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx)));
-
-        let repo_row = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .child(self.repo_input.clone()),
-            )
-            .child(fetch_button);
-
+        // Controls: state filter, local filter.
         let state_tabs = div()
             .flex()
             .gap(px(2.))
@@ -247,7 +205,6 @@ impl OopsHelper {
             .flex()
             .flex_col()
             .gap(px(7.))
-            .child(repo_row)
             .child(state_tabs)
             .child(self.filter_input.clone())
             .child(div().h(px(1.)).my(px(2.)).bg(rgb(theme::BORDER_SOFT)))
@@ -270,7 +227,7 @@ impl OopsHelper {
             let message = if loading && total == 0 {
                 "正在拉取 issues…"
             } else if total == 0 {
-                "没有可用 issue（PR 已过滤）。在设置 → 仓库中添加仓库后点击刷新。"
+                "没有可用 issue（PR 已过滤）。在设置 → 仓库中添加仓库后点击 Open / Closed / All 重新拉取。"
             } else {
                 "当前筛选没有匹配的 issue。"
             };
