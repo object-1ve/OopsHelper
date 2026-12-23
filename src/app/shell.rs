@@ -260,6 +260,9 @@ impl Render for OopsHelper {
                     .child(self.render_main(cx)),
             )
             .child(self.render_status_bar(visible_count))
+            .when_some(self.render_message(), |element, message| {
+                element.child(message)
+            })
             .when(self.settings_open, |element| {
                 element.child(self.render_settings(cx))
             })

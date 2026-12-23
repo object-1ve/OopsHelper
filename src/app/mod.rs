@@ -19,6 +19,7 @@
 mod changelog;
 mod detail;
 mod markdown;
+mod message;
 mod persistence;
 mod poll;
 mod publish;
@@ -57,6 +58,7 @@ use self::release::{
     normalize_release_interval_secs, normalize_release_min_commits,
     DEFAULT_AUTO_RELEASE_INTERVAL_SECS, DEFAULT_AUTO_RELEASE_MIN_COMMITS,
 };
+use self::message::Message;
 use self::settings::SettingsTab;
 use self::update::UpdateStage;
 use self::widgets::{issue_matches, now_hms};
@@ -450,8 +452,8 @@ pub struct OopsHelper {
     window_handle: Option<AnyWindowHandle>,
     last_persist: Option<Instant>,
     dispatch_error: Option<String>,
-    /// Session ID copied from the run card, shown as "已复制" until it expires.
-    copied_session: Option<(String, Instant)>,
+    /// Transient bottom message shown after actions such as copying a session ID.
+    message: Option<Message>,
     publish_confirm: Option<PublishConfirm>,
     /// `(repo, issue number)` keys ticked in the sidebar for batch publish / close.
     batch_selected: HashSet<(String, IssueNumber)>,
@@ -653,7 +655,7 @@ impl OopsHelper {
             window_handle: None,
             last_persist: None,
             dispatch_error: None,
-            copied_session: None,
+            message: None,
             publish_confirm: None,
             batch_selected: HashSet::new(),
             runs,
