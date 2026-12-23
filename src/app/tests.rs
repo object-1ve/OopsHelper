@@ -651,45 +651,43 @@ fn issue_with(id: u64, state: &str, updated_at: &str) -> Issue {
 }
 
 #[test]
-fn poll_interval_backs_off_and_slows_in_background() {
-    assert_eq!(poll_interval_secs(true, 0, 60), 60);
-    assert_eq!(poll_interval_secs(false, 0, 60), 300);
-    assert_eq!(poll_interval_secs(true, 1, 60), 120);
-    assert_eq!(poll_interval_secs(true, 2, 60), 240);
-    assert_eq!(poll_interval_secs(true, 3, 60), 480);
-    assert_eq!(poll_interval_secs(true, 4, 60), 900);
-    assert_eq!(poll_interval_secs(true, 5, 60), 900);
-    assert_eq!(poll_interval_secs(false, 1, 60), 600);
-    assert_eq!(poll_interval_secs(false, 2, 60), 900);
+fn poll_interval_backs_off() {
+    assert_eq!(poll_interval_secs(0, 60), 60);
+    assert_eq!(poll_interval_secs(1, 60), 120);
+    assert_eq!(poll_interval_secs(2, 60), 240);
+    assert_eq!(poll_interval_secs(3, 60), 480);
+    assert_eq!(poll_interval_secs(4, 60), 900);
+    assert_eq!(poll_interval_secs(5, 60), 900);
+    // Foreground and background share the same cadence.
+    assert_eq!(poll_interval_secs(0, 600), 600);
+    assert_eq!(poll_interval_secs(1, 600), 900);
 }
 
 #[test]
 fn poll_interval_uses_configured_seconds_and_clamps_range() {
-    assert_eq!(poll_interval_secs(true, 0, 30), 30);
-    assert_eq!(poll_interval_secs(false, 0, 30), 150);
-    assert_eq!(poll_interval_secs(true, 1, 30), 60);
-    assert_eq!(poll_interval_secs(true, 0, 600), 600);
-    assert_eq!(poll_interval_secs(false, 0, 600), 3000);
-    assert_eq!(poll_interval_secs(true, 4, 600), 900);
-    assert_eq!(poll_interval_secs(true, 4, 3600), 3600);
-    assert_eq!(poll_interval_secs(true, 0, 1), 10);
-    assert_eq!(poll_interval_secs(true, 0, 9999), 3600);
+    assert_eq!(poll_interval_secs(0, 30), 30);
+    assert_eq!(poll_interval_secs(1, 30), 60);
+    assert_eq!(poll_interval_secs(0, 600), 600);
+    assert_eq!(poll_interval_secs(4, 600), 900);
+    assert_eq!(poll_interval_secs(4, 3600), 3600);
+    assert_eq!(poll_interval_secs(0, 1), 10);
+    assert_eq!(poll_interval_secs(0, 9999), 3600);
     assert_eq!(clamp_poll_interval_secs(0), 10);
     assert_eq!(clamp_poll_interval_secs(3601), 3600);
 }
 
 #[test]
-fn poll_repo_due_handles_never_polled_backoff_and_background() {
+fn poll_repo_due_handles_never_polled_and_backoff() {
     use std::time::Duration;
-    assert!(poll_repo_due(None, true, 0, 60));
-    assert!(!poll_repo_due(Some(Duration::from_secs(59)), true, 0, 60));
-    assert!(poll_repo_due(Some(Duration::from_secs(60)), true, 0, 60));
-    // Background cadence slows to 5×.
-    assert!(!poll_repo_due(Some(Duration::from_secs(299)), false, 0, 60));
-    assert!(poll_repo_due(Some(Duration::from_secs(300)), false, 0, 60));
+    assert!(poll_repo_due(None, 0, 60));
+    assert!(!poll_repo_due(Some(Duration::from_secs(59)), 0, 60));
+    assert!(poll_repo_due(Some(Duration::from_secs(60)), 0, 60));
+    // No background slowdown: a 600s interval is due at 600s.
+    assert!(!poll_repo_due(Some(Duration::from_secs(599)), 0, 600));
+    assert!(poll_repo_due(Some(Duration::from_secs(600)), 0, 600));
     // Failures back off independently per repo.
-    assert!(!poll_repo_due(Some(Duration::from_secs(60)), true, 1, 60));
-    assert!(poll_repo_due(Some(Duration::from_secs(120)), true, 1, 60));
+    assert!(!poll_repo_due(Some(Duration::from_secs(60)), 1, 60));
+    assert!(poll_repo_due(Some(Duration::from_secs(120)), 1, 60));
 }
 
 #[test]

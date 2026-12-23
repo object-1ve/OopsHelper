@@ -17,8 +17,6 @@ pub(super) const DEFAULT_POLL_INTERVAL_SECS: u64 = 60;
 pub(super) const POLL_INTERVAL_MIN_SECS: u64 = 10;
 /// Maximum configurable poll interval.
 pub(super) const POLL_INTERVAL_MAX_SECS: u64 = 3600;
-/// Background/unfocused polls slow down by this factor.
-const POLL_BACKGROUND_FACTOR: u64 = 5;
 /// How often the background loop wakes up to check whether a poll is due and
 /// refresh the live countdown.
 const POLL_TICK_SECS: u64 = 1;
@@ -63,21 +61,11 @@ pub(super) fn parse_poll_interval_secs(text: &str) -> Result<u64, String> {
     Ok(secs)
 }
 
-/// Seconds until the next poll attempt, given window focus, consecutive
-/// failures and the configured active interval. Active windows poll at the
-/// configured cadence; background windows poll 5× slower and failures back
-/// off exponentially up to `max(POLL_BACKOFF_MAX_SECS, base)`.
-pub(super) fn poll_interval_secs(
-    window_active: bool,
-    failures: u32,
-    interval_secs: u64,
-) -> u64 {
-    let interval = clamp_poll_interval_secs(interval_secs);
-    let base = if window_active {
-        interval
-    } else {
-        interval.saturating_mul(POLL_BACKGROUND_FACTOR)
-    };
+/// Seconds until the next poll attempt, given consecutive failures and the
+/// configured interval. Foreground and background use the same cadence;
+/// failures back off exponentially up to `max(POLL_BACKOFF_MAX_SECS, base)`.
+pub(super) fn poll_interval_secs(failures: u32, interval_secs: u64) -> u64 {
+    let base = clamp_poll_interval_secs(interval_secs);
     if failures == 0 {
         return base;
     }
@@ -90,14 +78,13 @@ pub(super) fn poll_interval_secs(
 /// attempt, its consecutive failure count and the configured interval.
 pub(super) fn poll_repo_due(
     since_last: Option<Duration>,
-    window_active: bool,
     failures: u32,
     interval_secs: u64,
 ) -> bool {
     match since_last {
         None => true,
         Some(elapsed) => {
-            elapsed >= Duration::from_secs(poll_interval_secs(window_active, failures, interval_secs))
+            elapsed >= Duration::from_secs(poll_interval_secs(failures, interval_secs))
         }
     }
 }
@@ -172,10 +159,9 @@ pub(super) fn merge_poll_issues(existing: &mut Vec<Issue>, incoming: Vec<Issue>,
 impl OopsHelper {
     pub(super) fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
         append_poll_log(&format!(
-            "[LOOP START] auto_poll={} configured={}s background_factor={}x repos={} polling_repos={} log={}",
+            "[LOOP START] auto_poll={} configured={}s repos={} polling_repos={} log={}",
             if self.auto_poll { "on" } else { "off" },
             self.poll_interval_secs,
-            POLL_BACKGROUND_FACTOR,
             self.repos.len(),
             self.polling_repo_count(),
             super::persistence::poll_log_path().display(),
@@ -324,7 +310,7 @@ impl OopsHelper {
             }
             let poll = self.repo_polls.get(repo);
             let failures = poll.map_or(0, |poll| poll.failures);
-            let interval = poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+            let interval = poll_interval_secs(failures, self.poll_interval_secs);
             let secs = poll
                 .and_then(|poll| poll.last_attempt)
                 .map(|last| poll_remaining_secs(last.elapsed(), interval))
@@ -374,12 +360,7 @@ impl OopsHelper {
             let failures = poll.map_or(0, |poll| poll.failures);
             let last = poll.and_then(|poll| poll.last_attempt);
             let since_last = last.map(|at| now.saturating_duration_since(at));
-            if !poll_repo_due(
-                since_last,
-                self.window_active,
-                failures,
-                self.poll_interval_secs,
-            ) {
+            if !poll_repo_due(since_last, failures, self.poll_interval_secs) {
                 continue;
             }
             let replace = match &selected {
@@ -408,8 +389,7 @@ impl OopsHelper {
             .repo_polls
             .get(&repo)
             .map_or(0, |poll| poll.failures);
-        let effective_interval_secs =
-            poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+        let effective_interval_secs = poll_interval_secs(failures, self.poll_interval_secs);
         append_poll_log(&format!(
             "[POLL START] repo={repo} state={state} window={} configured={}s effective={}s failures={failures} since={} etag={}",
             if self.window_active { "active" } else { "background" },
@@ -527,8 +507,7 @@ impl OopsHelper {
                     .repo_polls
                     .get(&request.repo)
                     .map_or(0, |poll| poll.failures);
-                let next_interval =
-                    poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+                let next_interval = poll_interval_secs(failures, self.poll_interval_secs);
                 let safe_err = err.replace(['\r', '\n'], " ");
                 append_poll_log(&format!(
                     "[POLL ERR] repo={} state={} window={window} duration_ms={duration_ms} failures={failures} next_interval={next_interval}s token_refreshed={} error=\"{safe_err}\"",
@@ -561,7 +540,8 @@ impl OopsHelper {
         cx.notify();
     }
 
-    /// Track window focus so polling can drop to the slower background cadence.
+    /// Track window focus for logging and UI; polling cadence is identical in
+    /// foreground and background.
     pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.window_active == active {
             return;
@@ -581,7 +561,7 @@ impl OopsHelper {
                     continue;
                 }
                 let stale = poll.last_attempt.map_or(true, |last| {
-                    poll_repo_due(Some(last.elapsed()), true, 0, interval)
+                    poll_repo_due(Some(last.elapsed()), 0, interval)
                 });
                 if stale {
                     poll.last_attempt = None;
@@ -590,10 +570,8 @@ impl OopsHelper {
             }
         }
         append_poll_log(&format!(
-            "[WINDOW] active={active} configured={}s active_interval={}s background_interval={}s stale_reset={stale_reset}",
+            "[WINDOW] active={active} configured={}s stale_reset={stale_reset}",
             self.poll_interval_secs,
-            poll_interval_secs(true, 0, self.poll_interval_secs),
-            poll_interval_secs(false, 0, self.poll_interval_secs),
         ));
         cx.notify();
     }
