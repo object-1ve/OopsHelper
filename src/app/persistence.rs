@@ -1,7 +1,8 @@
 //! Config / runs persistence, local artifact paths and repo path validation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use gpui::{Context, ScrollHandle};
@@ -205,6 +206,65 @@ pub(super) fn validate_local_repo(raw: &str) -> Result<PathBuf, String> {
         return Err(format!("该目录不是 Git 仓库（缺少 .git）：{trimmed}"));
     }
     Ok(path)
+}
+
+/// Resolve a local Git clone directory to its canonical platform repo key by
+/// reading the configured Git remote (prefers `origin`).
+pub(super) fn resolve_local_git_repo(raw: &str) -> Result<(String, PathBuf), String> {
+    let path = validate_local_repo(raw)?;
+    let remote = git_remote_url(&path)?;
+    let repo = crate::forge::normalize_repo(&remote).ok_or_else(|| {
+        format!("无法从远程仓库地址识别平台仓库：{remote}（仅支持 GitHub / GitLab / Gitee）")
+    })?;
+    Ok((repo, path))
+}
+
+fn git_remote_url(path: &Path) -> Result<String, String> {
+    if let Ok(url) = run_git(path, &["remote", "get-url", "origin"]) {
+        if !url.is_empty() {
+            return Ok(url);
+        }
+    }
+    let remotes = run_git(path, &["remote"])?;
+    let Some(name) = remotes.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Err("本地仓库未配置远程仓库（git remote 为空）".to_string());
+    };
+    let url = run_git(path, &["remote", "get-url", name])?;
+    if url.is_empty() {
+        return Err(format!("无法读取远程仓库 {name} 的地址"));
+    }
+    Ok(url)
+}
+
+fn run_git(repo_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(repo_dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command
+        .output()
+        .map_err(|err| format!("无法执行 git：{err}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("git {} 失败", args.join(" "))
+        } else {
+            format!("git {} 失败：{stderr}", args.join(" "))
+        })
+    }
 }
 
 /// Store a trimmed local clone path for `repo`, removing the entry when blank.

@@ -120,8 +120,16 @@ impl RepoRef {
             value
         } else if let Some(value) = strip_url(raw) {
             value
+        } else if let Some(value) = strip_scp_like(raw) {
+            value
         } else if let Some(value) = strip_host_prefix(raw) {
             value
+        } else if raw
+            .split_once(':')
+            .is_some_and(|(before, _)| !before.contains('/'))
+        {
+            // Unsupported scp-like remote (`git@example.com:owner/repo`).
+            return None;
         } else {
             (Platform::GitHub, raw.to_string())
         };
@@ -240,13 +248,9 @@ fn strip_explicit_prefix(input: &str) -> Option<(Platform, String)> {
 
 fn strip_url(input: &str) -> Option<(Platform, String)> {
     let lower = input.to_ascii_lowercase();
-    let rest = if lower.starts_with("https://") {
-        &input["https://".len()..]
-    } else if lower.starts_with("http://") {
-        &input["http://".len()..]
-    } else {
-        return None;
-    };
+    let rest = ["https://", "http://", "ssh://", "git://", "git+ssh://"]
+        .iter()
+        .find_map(|scheme| lower.starts_with(scheme).then(|| &input[scheme.len()..]))?;
     let (authority, path) = rest.split_once('/')?;
     let host = authority
         .rsplit('@')
@@ -255,6 +259,19 @@ fn strip_url(input: &str) -> Option<(Platform, String)> {
         .split(':')
         .next()
         .unwrap_or("")
+        .trim_start_matches("www.")
+        .to_ascii_lowercase();
+    let platform = platform_for_host(&host)?;
+    Some((platform, path.to_string()))
+}
+
+/// Parse scp-like Git remote syntax (`git@github.com:owner/repo.git`).
+fn strip_scp_like(input: &str) -> Option<(Platform, String)> {
+    let (authority, path) = input.split_once(':')?;
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
         .trim_start_matches("www.")
         .to_ascii_lowercase();
     let platform = platform_for_host(&host)?;

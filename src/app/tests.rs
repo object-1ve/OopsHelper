@@ -1,4 +1,6 @@
-use super::persistence::{parse_persisted_runs, set_repo_dir, validate_local_repo};
+use super::persistence::{
+    parse_persisted_runs, resolve_local_git_repo, set_repo_dir, validate_local_repo,
+};
 use super::poll::{
     clamp_poll_interval_secs, format_poll_countdown, is_rate_limit_error, merge_poll_issues,
     parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_repo_due, poll_since,
@@ -589,6 +591,51 @@ fn repo_dirs_normalize_and_migrate_legacy_dir() {
         dirs.get("object-1ve/OopsEditor").map(String::as_str),
         Some("D:\\new")
     );
+}
+
+#[test]
+fn resolve_local_git_repo_reads_remote_url() {
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+    }
+    let root = std::env::temp_dir().join(format!(
+        "oopshelper-local-repo-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    git(&root, &["init", "--quiet"]);
+
+    let missing_remote = resolve_local_git_repo(&root.to_string_lossy()).unwrap_err();
+    assert!(missing_remote.contains("未配置远程仓库"), "{missing_remote}");
+
+    git(
+        &root,
+        &["remote", "add", "origin", "git@github.com:object-1ve/OopsEditor.git"],
+    );
+    let (repo, path) = resolve_local_git_repo(&root.to_string_lossy()).unwrap();
+    assert_eq!(repo, "object-1ve/OopsEditor");
+    assert_eq!(path, root);
+
+    git(
+        &root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "ssh://git@gitlab.com/group/sub/repo.git",
+        ],
+    );
+    let (repo, _) = resolve_local_git_repo(&root.to_string_lossy()).unwrap();
+    assert_eq!(repo, "gitlab.com/group/sub/repo");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]

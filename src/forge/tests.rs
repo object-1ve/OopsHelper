@@ -182,6 +182,29 @@ fn normalizes_repo_inputs() {
     assert_eq!(normalize_repo("https://example.com/owner/repo"), None);
     assert_eq!(normalize_repo("https://gitee.com/owner"), None);
     assert_eq!(normalize_repo("https://gitlab.com/owner"), None);
+
+    // SSH / scp-like Git remote URLs.
+    assert_eq!(
+        normalize_repo("git@github.com:owner/repo.git"),
+        Some("owner/repo".into())
+    );
+    assert_eq!(
+        normalize_repo("ssh://git@github.com/owner/repo.git"),
+        Some("owner/repo".into())
+    );
+    assert_eq!(
+        normalize_repo("git@gitlab.com:group/sub/repo.git"),
+        Some("gitlab.com/group/sub/repo".into())
+    );
+    assert_eq!(
+        normalize_repo("ssh://git@gitlab.com/group/repo.git"),
+        Some("gitlab.com/group/repo".into())
+    );
+    assert_eq!(
+        normalize_repo("git@gitee.com:owner/repo.git"),
+        Some("gitee.com/owner/repo".into())
+    );
+    assert_eq!(normalize_repo("git@example.com:owner/repo.git"), None);
 }
 
 #[test]

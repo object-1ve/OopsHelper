@@ -4,9 +4,14 @@
 //! (scheduled issue poll interval), 发版 (automatic release), 更新 (software
 //! update), 关于 (version + changelog).
 
-use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba, svg};
+use gpui::{
+    Context, Div, Entity, FontWeight, MouseButton, PathPromptOptions, div, prelude::*, px, rgb,
+    rgba, svg,
+};
 
-use super::persistence::{append_poll_log, config_path, poll_log_path, set_repo_dir};
+use super::persistence::{
+    append_poll_log, config_path, poll_log_path, resolve_local_git_repo, set_repo_dir,
+};
 use super::poll::{
     parse_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS, POLL_INTERVAL_MAX_SECS,
     POLL_INTERVAL_MIN_SECS,
@@ -343,6 +348,18 @@ impl OopsHelper {
 
     pub(super) fn add_repo_from_settings(&mut self, cx: &mut Context<Self>) {
         let raw = self.settings_repo_input.read(cx).content().trim().to_string();
+        let trimmed = raw.trim().trim_matches('"');
+        // Pasting a local clone directory resolves the remote repo from Git.
+        if !trimmed.is_empty() && std::path::Path::new(trimmed).is_dir() {
+            match resolve_local_git_repo(trimmed) {
+                Ok((repo, path)) => self.add_repo_with_dir(repo, path, cx),
+                Err(message) => {
+                    self.settings_error = Some(message);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         let Some(repo) = forge::normalize_repo(&raw) else {
             self.settings_error = Some(
                 "仓库格式无效：请输入 owner/repo 或 GitHub / GitLab / Gitee 仓库 URL".to_string(),
@@ -364,6 +381,82 @@ impl OopsHelper {
             self.refresh_repo(repo, cx);
         }
         cx.notify();
+    }
+
+    /// Add (or update) a repo and bind its local Git clone directory.
+    fn add_repo_with_dir(&mut self, repo: String, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        let dir = path.to_string_lossy().into_owned();
+        let added = !self.repos.contains(&repo);
+        if added {
+            self.repos.push(repo.clone());
+            self.repo_polling.insert(repo.clone(), true);
+        }
+        set_repo_dir(&mut self.repo_dirs, &repo, &dir);
+        for ((run_repo, _), entry) in self.runs.iter_mut() {
+            if run_repo == &repo {
+                entry.repo_dir = path.clone();
+            }
+        }
+        self.ensure_settings_dir_inputs(cx);
+        if let Some((input, _)) = self.settings_dir_inputs.get(&repo) {
+            if input.read(cx).content() != dir {
+                input.update(cx, |input, cx| input.set_content(dir, cx));
+            }
+        }
+        self.settings_repo_input
+            .update(cx, |input, cx| input.set_content("", cx));
+        self.settings_error = None;
+        self.save_config(cx);
+        if added {
+            self.refresh_repo(repo, cx);
+        }
+        cx.notify();
+    }
+
+    /// Open the native directory picker and add the selected local Git repo
+    /// using the repository found from its Git remote.
+    pub(super) fn pick_settings_repo_directory(&mut self, cx: &mut Context<Self>) {
+        if self.settings_repo_picking {
+            return;
+        }
+        self.settings_repo_picking = true;
+        self.settings_error = None;
+        cx.notify();
+
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择本地 Git 仓库目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = receiver.await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_repo_picking = false;
+                if !this.settings_open {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            let raw = path.to_string_lossy().into_owned();
+                            match resolve_local_git_repo(&raw) {
+                                Ok((repo, path)) => this.add_repo_with_dir(repo, path, cx),
+                                Err(message) => this.settings_error = Some(message),
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(err)) => {
+                        this.settings_error = Some(format!("打开目录选择器失败：{err}"));
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn remove_repo(&mut self, repo: &str, cx: &mut Context<Self>) {
@@ -731,6 +824,7 @@ impl OopsHelper {
     }
 
     fn render_settings_repos(&self, cx: &mut Context<Self>) -> Div {
+        let picking = self.settings_repo_picking;
         div()
             .flex()
             .flex_col()
@@ -740,7 +834,7 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径与「定时拉取该仓库 issue」开关。未配置路径时，在派发修复、继续修复或发布时会弹窗让你输入或选择目录。开启「定时自动拉取」后只监听开关为开启的仓库。"),
+                    .child("配置多个 GitHub / GitLab / Gitee 仓库后，左侧 issue 列表会统一显示所有仓库的内容（每行标注仓库来源），无需逐个切换；每个仓库单独保存本地克隆路径与「定时拉取该仓库 issue」开关。可直接「选择本地仓库」从 Git 远程地址自动识别仓库，也可手动输入 owner/repo 或仓库 URL。未配置路径时，在派发修复、继续修复或发布时会弹窗让你输入或选择目录。开启「定时自动拉取」后只监听开关为开启的仓库。"),
             )
             .child(
                 div()
@@ -847,6 +941,32 @@ impl OopsHelper {
                     .flex()
                     .items_center()
                     .gap(px(8.))
+                    .child(
+                        div()
+                            .id("settings-pick-repo-button")
+                            .px(px(12.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme::BORDER))
+                            .bg(rgb(theme::CARD))
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(if picking {
+                                theme::TEXT_DIM
+                            } else {
+                                theme::ACCENT
+                            }))
+                            .when(!picking, |element| {
+                                element
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(rgb(theme::HOVER)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.pick_settings_repo_directory(cx)
+                                    }))
+                            })
+                            .child(if picking { "选择中…" } else { "选择本地仓库" }),
+                    )
                     .child(
                         div()
                             .id("settings-add-repo-button")
