@@ -448,6 +448,8 @@ pub struct OopsHelper {
     window_handle: Option<AnyWindowHandle>,
     last_persist: Option<Instant>,
     dispatch_error: Option<String>,
+    /// Session ID copied from the run card, shown as "已复制" until it expires.
+    copied_session: Option<(String, Instant)>,
     publish_confirm: Option<PublishConfirm>,
     /// `(repo, issue number)` keys ticked in the sidebar for batch publish / close.
     batch_selected: HashSet<(String, IssueNumber)>,
@@ -649,6 +651,7 @@ impl OopsHelper {
             window_handle: None,
             last_persist: None,
             dispatch_error: None,
+            copied_session: None,
             publish_confirm: None,
             batch_selected: HashSet::new(),
             runs,

@@ -1,6 +1,8 @@
 //! Issue detail view and the omp run card (including publish controls).
 
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
+use std::time::{Duration, Instant};
+
+use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 
 use super::markdown::{
     MAX_SESSION_LINES, SessionItem, ToolStatus, parse_session_output, render_markdown,
@@ -17,7 +19,31 @@ use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::RunStatus;
 use crate::theme;
 
+const COPY_FEEDBACK_DURATION: Duration = Duration::from_millis(1500);
+
 impl OopsHelper {
+    pub(super) fn copy_session_id(&mut self, session_id: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(session_id.clone()));
+        self.copied_session = Some((session_id.clone(), Instant::now()));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COPY_FEEDBACK_DURATION)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let expired = this.copied_session.as_ref().is_some_and(|(id, copied_at)| {
+                    id == &session_id && copied_at.elapsed() >= COPY_FEEDBACK_DURATION
+                });
+                if expired {
+                    this.copied_session = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_session_item(
         &mut self,
         key: (String, IssueNumber),
@@ -102,11 +128,12 @@ impl OopsHelper {
 
         if let Some(entry) = run {
             let mut md_id = 0u64;
-            let mut parts = vec![format!("分支 oopshelper/issue-{}", issue.number)];
-            if let Some(session_id) = entry.session_id.as_deref().filter(|id| !id.trim().is_empty())
-            {
-                parts.push(format!("会话 {session_id}"));
-            }
+            let session_id = entry
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            let mut parts = Vec::new();
             if entry.status == RunStatus::Queued {
                 parts.push("排队等待本地 omp".to_string());
             } else {
@@ -123,12 +150,46 @@ impl OopsHelper {
                     parts.push(format!("总耗时 {}", format_duration(total)));
                 }
             }
-            card = card.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(theme::TEXT_MUTED))
-                    .child(parts.join(" · ")),
-            );
+            let mut meta = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(11.))
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(format!("分支 oopshelper/issue-{}", issue.number));
+            if let Some(session_id) = session_id {
+                let copied = self
+                    .copied_session
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == session_id);
+                let session_for_copy = session_id.to_string();
+                meta = meta.child(
+                    div()
+                        .id(format!("copy-session-id-{}", issue.number))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .cursor_pointer()
+                        .hover(|style| style.text_color(rgb(theme::ACCENT)).underline())
+                        .child(format!("· 会话 {session_id}"))
+                        .when(copied, |element| {
+                            element.child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::OPEN))
+                                    .child("已复制"),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_session_id(session_for_copy.clone(), cx);
+                        })),
+                );
+            }
+            if !parts.is_empty() {
+                meta = meta.child(format!("· {}", parts.join(" · ")));
+            }
+            card = card.child(meta);
 
             if is_resumable(entry.status) {
                 let issue_number = issue.number.clone();
