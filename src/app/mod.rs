@@ -49,7 +49,9 @@ use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
 use crate::updater;
 
-use self::persistence::{load_config, load_persisted_runs, validate_local_repo};
+use self::persistence::{
+    append_poll_log, load_config, load_persisted_runs, validate_local_repo,
+};
 use self::poll::{clamp_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS};
 use self::release::{
     normalize_release_interval_secs, normalize_release_min_commits,
@@ -890,6 +892,12 @@ impl OopsHelper {
         };
         self.merge_persisted_issues();
         self.ensure_selection();
+        let started_at = Instant::now();
+        append_poll_log(&format!(
+            "[REFRESH START] repo={repo} state={state} window={} configured={}s",
+            if self.window_active { "active" } else { "background" },
+            self.poll_interval_secs,
+        ));
 
         let repo_for_task = repo.clone();
         let state_for_task = state.clone();
@@ -920,19 +928,28 @@ impl OopsHelper {
                 if let Some(token) = refreshed {
                     this.auto_tokens.insert(platform, token);
                 }
+                let duration_ms = started_at.elapsed().as_millis();
                 let current_generation = this.repo_polls.get(&repo).map(|poll| poll.generation);
                 if current_generation != Some(generation) || !this.repos.contains(&repo) {
+                    append_poll_log(&format!(
+                        "[REFRESH DISCARD] repo={repo} state={state} reason=generation_or_repo_changed duration_ms={duration_ms}"
+                    ));
                     return;
                 }
                 if let Some(poll) = this.repo_polls.get_mut(&repo) {
                     poll.loading = false;
                 }
                 if this.state_filter.query() != state {
+                    append_poll_log(&format!(
+                        "[REFRESH DISCARD] repo={repo} state={state} reason=state_filter_changed duration_ms={duration_ms}"
+                    ));
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(data) => {
+                        let incoming = data.issues.len();
+                        let has_more = data.has_more;
                         if let Some(etag) = data.etag.clone() {
                             this.poll_etags.insert((repo.clone(), state.clone()), etag);
                         }
@@ -948,13 +965,24 @@ impl OopsHelper {
                         this.last_loaded = Some(now_hms());
                         this.save_config(cx);
                         this.auto_dispatch_pending(cx);
+                        let total = this
+                            .repo_polls
+                            .get(&repo)
+                            .map_or(0, |poll| poll.issues.len());
+                        append_poll_log(&format!(
+                            "[REFRESH OK] repo={repo} state={state} status=200 duration_ms={duration_ms} incoming={incoming} has_more={has_more} total={total}"
+                        ));
                     }
                     Err(err) => {
+                        let safe_err = err.replace(['\r', '\n'], " ");
                         if let Some(poll) = this.repo_polls.get_mut(&repo) {
                             poll.error = Some(err);
                         }
                         this.merge_persisted_issues();
                         this.ensure_selection();
+                        append_poll_log(&format!(
+                            "[REFRESH ERR] repo={repo} state={state} duration_ms={duration_ms} error=\"{safe_err}\""
+                        ));
                     }
                 }
                 cx.notify();

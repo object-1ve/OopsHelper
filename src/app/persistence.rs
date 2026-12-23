@@ -24,6 +24,39 @@ pub(super) fn runs_path() -> Option<PathBuf> {
         .map(|dir| dir.join("OopsHelper").join("runs.json"))
 }
 
+/// Persistent polling log: `%APPDATA%\OopsHelper\logs\poll.log`.
+pub(super) fn poll_log_path() -> PathBuf {
+    data_dir().join("logs").join("poll.log")
+}
+
+const POLL_LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+
+/// Append one timestamped line to the polling log, rotating to `poll.log.1`
+/// once the file exceeds 5 MiB. Best-effort: logging never breaks polling.
+pub(super) fn append_poll_log(message: &str) {
+    let path = poll_log_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let rotate = std::fs::metadata(&path)
+        .map(|meta| meta.len() >= POLL_LOG_MAX_BYTES)
+        .unwrap_or(false);
+    if rotate {
+        let backup = path.with_file_name("poll.log.1");
+        let _ = std::fs::remove_file(&backup);
+        let _ = std::fs::rename(&path, &backup);
+    }
+    let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        use std::io::Write;
+        let _ = writeln!(file, "{stamp} {message}");
+    }
+}
+
 fn parse_hms(text: &str) -> Option<u64> {
     let mut parts = text.split(':');
     let hours: u64 = parts.next()?.parse().ok()?;

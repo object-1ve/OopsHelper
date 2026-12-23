@@ -6,7 +6,7 @@
 
 use gpui::{Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba, svg};
 
-use super::persistence::{config_path, set_repo_dir};
+use super::persistence::{append_poll_log, config_path, poll_log_path, set_repo_dir};
 use super::poll::{
     parse_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS, POLL_INTERVAL_MAX_SECS,
     POLL_INTERVAL_MIN_SECS,
@@ -194,6 +194,12 @@ impl OopsHelper {
         let raw = self.poll_interval_input.read(cx).content().trim().to_string();
         match parse_poll_interval_secs(&raw) {
             Ok(secs) => {
+                if self.poll_interval_secs != secs {
+                    append_poll_log(&format!(
+                        "[SETTING] poll_interval={}s -> {secs}s",
+                        self.poll_interval_secs
+                    ));
+                }
                 self.poll_interval_secs = secs;
                 for poll in self.repo_polls.values_mut() {
                     poll.failures = 0;
@@ -930,7 +936,17 @@ impl OopsHelper {
                     .text_size(px(11.))
                     .line_height(px(18.))
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取已开启「定时拉取该仓库 issue」的仓库（可在设置 → 仓库中逐仓库开关，统一按左侧状态筛选）；窗口失焦或最小化时按 5 倍间隔拉取，连续失败会按仓库独立指数退避。"),
+                    .child("开启左侧栏「定时自动拉取 issue」后，按此处设置的间隔增量拉取已开启「定时拉取该仓库 issue」的仓库（可在设置 → 仓库中逐仓库开关，统一按左侧状态筛选）；窗口失焦或最小化时按 5 倍间隔拉取（例如 600 秒 → 50 分钟，恢复窗口时若已到期会立即补拉），连续失败会按仓库独立指数退避。"),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .child(format!(
+                        "每次定时/手动拉取都会追加记录到：{}（心跳、窗口切换与卡顿也会记录）",
+                        poll_log_path().display()
+                    )),
             )
             .child(
                 div()

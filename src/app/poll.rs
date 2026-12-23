@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{AppContext, Context};
 
+use super::persistence::append_poll_log;
 use super::token;
 use super::widgets::now_hms;
 use super::{OopsHelper, PAGE_SIZE};
@@ -36,6 +37,8 @@ struct PollRequest {
     since: Option<String>,
     etag: Option<String>,
     token: Option<String>,
+    started_at: Instant,
+    window_active: bool,
 }
 
 /// Clamp a configured interval into the supported range.
@@ -168,12 +171,40 @@ pub(super) fn merge_poll_issues(existing: &mut Vec<Issue>, incoming: Vec<Issue>,
 
 impl OopsHelper {
     pub(super) fn start_poll_loop(&mut self, cx: &mut Context<Self>) {
+        append_poll_log(&format!(
+            "[LOOP START] auto_poll={} configured={}s background_factor={}x repos={} polling_repos={} log={}",
+            if self.auto_poll { "on" } else { "off" },
+            self.poll_interval_secs,
+            POLL_BACKGROUND_FACTOR,
+            self.repos.len(),
+            self.polling_repo_count(),
+            super::persistence::poll_log_path().display(),
+        ));
         cx.spawn(async move |this, cx| {
+            let mut last_tick = Instant::now();
+            let mut ticks_since_heartbeat = 0u64;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(POLL_TICK_SECS))
                     .await;
+                let gap = last_tick.elapsed();
+                last_tick = Instant::now();
+                if gap > Duration::from_secs(POLL_TICK_SECS + 4) {
+                    append_poll_log(&format!(
+                        "[TICK GAP] gap={}ms expected={}ms (Windows sleep or timer stall)",
+                        gap.as_millis(),
+                        POLL_TICK_SECS * 1000,
+                    ));
+                }
+                ticks_since_heartbeat += 1;
+                let heartbeat = ticks_since_heartbeat >= 60;
+                if heartbeat {
+                    ticks_since_heartbeat = 0;
+                }
                 let request = match this.update(cx, |this, cx| {
+                    if heartbeat && this.auto_poll {
+                        this.log_poll_heartbeat();
+                    }
                     let request = this.poll_due();
                     this.check_auto_release(cx);
                     if this.auto_poll {
@@ -216,10 +247,11 @@ impl OopsHelper {
                     .await;
                 if this
                     .update(cx, |this, cx| {
+                        let token_refreshed = refreshed.is_some();
                         if let Some(token) = refreshed {
                             this.auto_tokens.insert(platform, token);
                         }
-                        this.finish_poll(request, result, cx)
+                        this.finish_poll(request, result, token_refreshed, cx)
                     })
                     .is_err()
                 {
@@ -250,6 +282,10 @@ impl OopsHelper {
         }
         let enabled = !self.repo_polling_enabled(repo);
         self.repo_polling.insert(repo.to_string(), enabled);
+        append_poll_log(&format!(
+            "[SETTING] repo_polling repo={repo} enabled={}",
+            if enabled { "on" } else { "off" }
+        ));
         if let Some(poll) = self.repo_polls.get_mut(repo) {
             poll.failures = 0;
             poll.error = None;
@@ -260,6 +296,19 @@ impl OopsHelper {
         }
         self.save_config(cx);
         cx.notify();
+    }
+
+    fn log_poll_heartbeat(&self) {
+        let next = self.poll_countdown().unwrap_or_else(|| "-".to_string());
+        append_poll_log(&format!(
+            "[HEARTBEAT] window={} auto_poll={} polling_repos={} loading={} loading_more={} in_flight={} next=\"{next}\"",
+            if self.window_active { "active" } else { "background" },
+            if self.auto_poll { "on" } else { "off" },
+            self.polling_repo_count(),
+            self.is_loading(),
+            self.is_loading_more(),
+            self.poll_in_flight_repo.as_deref().unwrap_or("-"),
+        ));
     }
 
     /// Countdown to the next scheduled poll across monitored repos, or
@@ -355,9 +404,24 @@ impl OopsHelper {
         );
         let etag = self.poll_etags.get(&(repo.clone(), state.clone())).cloned();
         let token = self.current_token_for(&repo);
+        let failures = self
+            .repo_polls
+            .get(&repo)
+            .map_or(0, |poll| poll.failures);
+        let effective_interval_secs =
+            poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+        append_poll_log(&format!(
+            "[POLL START] repo={repo} state={state} window={} configured={}s effective={}s failures={failures} since={} etag={}",
+            if self.window_active { "active" } else { "background" },
+            self.poll_interval_secs,
+            effective_interval_secs,
+            if since.is_some() { "yes" } else { "no" },
+            if etag.is_some() { "yes" } else { "no" },
+        ));
         let poll = self.repo_polls.entry(repo.clone()).or_default();
         let generation = poll.generation;
-        poll.last_attempt = Some(now);
+        let started_at = Instant::now();
+        poll.last_attempt = Some(started_at);
         self.poll_in_flight_repo = Some(repo.clone());
         Some(PollRequest {
             generation,
@@ -366,6 +430,8 @@ impl OopsHelper {
             since,
             etag,
             token,
+            started_at,
+            window_active: self.window_active,
         })
     }
 
@@ -373,18 +439,36 @@ impl OopsHelper {
         &mut self,
         request: PollRequest,
         result: Result<FetchResult, String>,
+        token_refreshed: bool,
         cx: &mut Context<Self>,
     ) {
         self.poll_in_flight_repo = None;
+        let duration_ms = request.started_at.elapsed().as_millis();
+        let window = if request.window_active {
+            "active"
+        } else {
+            "background"
+        };
         let current_generation = self
             .repo_polls
             .get(&request.repo)
             .map_or(0, |poll| poll.generation);
-        if request.generation != current_generation
-            || !self.repos.contains(&request.repo)
-            || !self.repo_polling_enabled(&request.repo)
-            || request.state != self.state_filter.query()
-        {
+        let discard_reason = if request.generation != current_generation {
+            Some("generation_changed")
+        } else if !self.repos.contains(&request.repo) {
+            Some("repo_removed")
+        } else if !self.repo_polling_enabled(&request.repo) {
+            Some("repo_polling_disabled")
+        } else if request.state != self.state_filter.query() {
+            Some("state_filter_changed")
+        } else {
+            None
+        };
+        if let Some(reason) = discard_reason {
+            append_poll_log(&format!(
+                "[POLL DISCARD] repo={} state={} window={window} reason={reason} duration_ms={duration_ms}",
+                request.repo, request.state,
+            ));
             return;
         }
         match result {
@@ -394,6 +478,8 @@ impl OopsHelper {
                         .insert((request.repo.clone(), request.state.clone()), etag);
                 }
                 let not_modified = data.not_modified;
+                let incoming = data.issues.len();
+                let has_more = data.has_more;
                 if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
                     poll.failures = 0;
                     poll.error = None;
@@ -415,6 +501,17 @@ impl OopsHelper {
                     self.ensure_selection();
                     self.auto_dispatch_pending(cx);
                 }
+                let total = self
+                    .repo_polls
+                    .get(&request.repo)
+                    .map_or(0, |poll| poll.issues.len());
+                append_poll_log(&format!(
+                    "[POLL OK] repo={} state={} window={window} status={} duration_ms={duration_ms} incoming={incoming} has_more={has_more} total={total} failures=0 token_refreshed={}",
+                    request.repo,
+                    request.state,
+                    if not_modified { 304 } else { 200 },
+                    if token_refreshed { "yes" } else { "no" },
+                ));
                 cx.notify();
             }
             Err(err) => {
@@ -426,6 +523,19 @@ impl OopsHelper {
                     }
                     poll.error = Some(message);
                 }
+                let failures = self
+                    .repo_polls
+                    .get(&request.repo)
+                    .map_or(0, |poll| poll.failures);
+                let next_interval =
+                    poll_interval_secs(self.window_active, failures, self.poll_interval_secs);
+                let safe_err = err.replace(['\r', '\n'], " ");
+                append_poll_log(&format!(
+                    "[POLL ERR] repo={} state={} window={window} duration_ms={duration_ms} failures={failures} next_interval={next_interval}s token_refreshed={} error=\"{safe_err}\"",
+                    request.repo,
+                    request.state,
+                    if token_refreshed { "yes" } else { "no" },
+                ));
                 cx.notify();
             }
         }
@@ -433,6 +543,11 @@ impl OopsHelper {
 
     pub(super) fn toggle_auto_poll(&mut self, cx: &mut Context<Self>) {
         self.auto_poll = !self.auto_poll;
+        append_poll_log(&format!(
+            "[SETTING] auto_poll={} configured={}s",
+            if self.auto_poll { "on" } else { "off" },
+            self.poll_interval_secs,
+        ));
         for poll in self.repo_polls.values_mut() {
             poll.failures = 0;
             poll.error = None;
@@ -452,6 +567,7 @@ impl OopsHelper {
             return;
         }
         self.window_active = active;
+        let mut stale_reset = 0u32;
         if active && self.auto_poll && !self.shutting_down {
             let interval = self.poll_interval_secs;
             for repo in self.repos.clone() {
@@ -469,9 +585,16 @@ impl OopsHelper {
                 });
                 if stale {
                     poll.last_attempt = None;
+                    stale_reset += 1;
                 }
             }
         }
+        append_poll_log(&format!(
+            "[WINDOW] active={active} configured={}s active_interval={}s background_interval={}s stale_reset={stale_reset}",
+            self.poll_interval_secs,
+            poll_interval_secs(true, 0, self.poll_interval_secs),
+            poll_interval_secs(false, 0, self.poll_interval_secs),
+        ));
         cx.notify();
     }
 }
