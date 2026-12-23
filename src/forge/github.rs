@@ -2,7 +2,9 @@
 
 
 use super::http::{api_error, build_agent, encode_query, header_string};
-use super::types::{CommentInfo, FetchResult, Issue, IssueNumber, Platform, RepoRef};
+use super::types::{
+    CommentInfo, FetchResult, Issue, IssueComment, IssueNumber, Platform, RepoRef,
+};
 
 const PLATFORM: Platform = Platform::GitHub;
 
@@ -81,6 +83,42 @@ pub(super) fn fetch_issues_at(
         etag: response_etag,
         not_modified: false,
     })
+}
+
+pub(super) fn fetch_issue_comments_at(
+    base: &str,
+    use_proxy: bool,
+    repo: &RepoRef,
+    number: &IssueNumber,
+    page: u32,
+    per_page: u32,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    let url = format!(
+        "{base}/repos/{}/issues/{number}/comments?per_page={per_page}&page={page}",
+        repo.path
+    );
+    let agent = build_agent(use_proxy);
+    let mut request = agent
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("User-Agent", "OopsHelper");
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request
+        .call()
+        .map_err(|err| format!("网络请求失败：{err}"))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("读取响应失败：{err}"))?;
+    if status != 200 {
+        return Err(api_error(PLATFORM, status, &text, false));
+    }
+    serde_json::from_str(&text).map_err(|err| format!("解析回复失败：{err}"))
 }
 
 pub(super) fn upsert_issue_comment_at(

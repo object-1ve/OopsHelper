@@ -18,6 +18,7 @@
 
 mod changelog;
 mod detail;
+mod issue_content;
 mod markdown;
 mod message;
 mod persistence;
@@ -45,7 +46,7 @@ use std::time::Instant;
 use gpui::{AnyWindowHandle, Context, Entity, ScrollHandle, Subscription, point, prelude::*, px};
 use serde::{Deserialize, Serialize};
 
-use crate::forge::{self, Issue, IssueNumber, Platform};
+use crate::forge::{self, Issue, IssueComment, IssueNumber, Platform};
 use crate::input::TextInput;
 use crate::omp::{self, RunControl, RunStatus};
 use crate::updater;
@@ -58,6 +59,7 @@ use self::release::{
     normalize_release_interval_secs, normalize_release_min_commits,
     DEFAULT_AUTO_RELEASE_INTERVAL_SECS, DEFAULT_AUTO_RELEASE_MIN_COMMITS,
 };
+use self::issue_content::ImageState;
 use self::message::Message;
 use self::settings::SettingsTab;
 use self::update::UpdateStage;
@@ -350,6 +352,18 @@ impl RunEntry {
     }
 }
 
+/// Loaded replies/detail state for one issue in the right-hand content area.
+#[derive(Default)]
+struct IssueDetail {
+    /// `Issue.updated_at` snapshot the current comments were fetched for.
+    issue_updated_at: String,
+    issue_comments: u32,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    comments: Vec<IssueComment>,
+}
+
 /// Per-repository issue cache and polling state for the unified multi-repo list.
 #[derive(Default)]
 struct RepoPoll {
@@ -459,6 +473,10 @@ pub struct OopsHelper {
     runs: HashMap<(String, IssueNumber), RunEntry>,
     queue: VecDeque<(String, IssueNumber)>,
     active_run: Option<(String, IssueNumber)>,
+    /// Cached replies for the right-hand issue detail view.
+    issue_details: HashMap<(String, IssueNumber), IssueDetail>,
+    /// Downloaded/loading images keyed by URL for inline issue/reply rendering.
+    images: HashMap<String, ImageState>,
 
     state_filter: StateFilter,
     repos: Vec<String>,
@@ -652,6 +670,8 @@ impl OopsHelper {
             runs,
             queue: VecDeque::new(),
             active_run: None,
+            issue_details: HashMap::new(),
+            images: HashMap::new(),
             state_filter,
             repos,
             repo_dirs,
@@ -934,6 +954,7 @@ impl OopsHelper {
                         }
                         this.merge_persisted_issues();
                         this.ensure_selection();
+                        this.ensure_selected_detail(cx);
                         this.last_loaded = Some(now_hms());
                         this.save_config(cx);
                         this.auto_dispatch_pending(cx);
@@ -952,6 +973,7 @@ impl OopsHelper {
                         }
                         this.merge_persisted_issues();
                         this.ensure_selection();
+                        this.ensure_selected_detail(cx);
                         append_poll_log(&format!(
                             "[REFRESH ERR] repo={repo} state={state} duration_ms={duration_ms} error=\"{safe_err}\""
                         ));
@@ -1050,6 +1072,7 @@ impl OopsHelper {
                     }
                     this.merge_persisted_issues();
                     this.ensure_selection();
+                    this.ensure_selected_detail(cx);
                     this.last_loaded = Some(now_hms());
                     this.auto_dispatch_pending(cx);
                     cx.notify();
@@ -1071,6 +1094,7 @@ impl OopsHelper {
         self.dispatch_error = None;
         self.publish_confirm = None;
         self.detail_scroll.set_offset(point(px(0.), px(0.)));
+        self.ensure_selected_detail(cx);
         cx.notify();
     }
 

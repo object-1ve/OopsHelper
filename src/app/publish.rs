@@ -425,6 +425,7 @@ impl OopsHelper {
 
     fn apply_publish_progress(&mut self, key: &(String, IssueNumber), progress: EntryProgress) {
         let mut closed = false;
+        let comments_changed = progress.comment.is_some();
         if let Some(entry) = self.runs.get_mut(key) {
             if let Some(base) = progress.base_branch {
                 entry.publish_base = Some(base);
@@ -454,6 +455,9 @@ impl OopsHelper {
                     issue.state = "closed".to_string();
                 }
             }
+        }
+        if comments_changed || closed {
+            self.issue_details.remove(key);
         }
     }
 
@@ -647,6 +651,7 @@ impl OopsHelper {
                         }
                     }
                 }
+                this.ensure_selected_detail(cx);
                 // A pushed tag counts as the last release even if commenting or
                 // closing an issue failed afterwards.
                 if released_tag.is_some() {
@@ -763,6 +768,7 @@ impl OopsHelper {
                                 }
                             }
                         }
+                        this.ensure_selected_detail(cx);
                         this.persist_runs(true);
                         cx.notify();
                     });

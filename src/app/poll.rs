@@ -479,6 +479,7 @@ impl OopsHelper {
                 if !not_modified {
                     self.merge_persisted_issues();
                     self.ensure_selection();
+                    self.ensure_selected_detail(cx);
                     self.auto_dispatch_pending(cx);
                 }
                 let total = self

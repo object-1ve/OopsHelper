@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::http::{api_error, build_agent, encode_path, encode_query, header_string};
 use super::types::{
-    CommentInfo, FetchResult, Issue, IssueNumber, Label, Platform, RepoRef, User,
+    CommentInfo, FetchResult, Issue, IssueComment, IssueNumber, Label, Platform, RepoRef, User,
 };
 
 const PLATFORM: Platform = Platform::GitLab;
@@ -54,6 +54,21 @@ struct GitLabIssue {
 #[derive(Debug, Deserialize)]
 struct GitLabNote {
     id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabComment {
+    id: u64,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    author: Option<GitLabUser>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    system: bool,
 }
 
 fn auth_headers(
@@ -189,6 +204,64 @@ pub(super) fn fetch_issues_at(
         etag: response_etag,
         not_modified: false,
     })
+}
+
+pub(super) fn fetch_issue_comments_at(
+    base: &str,
+    use_proxy: bool,
+    repo: &RepoRef,
+    number: &IssueNumber,
+    page: u32,
+    per_page: u32,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    let project = encode_path(&repo.path);
+    let url = format!(
+        "{base}/projects/{project}/issues/{number}/notes?per_page={per_page}&page={page}&sort=asc&order_by=created_at"
+    );
+    let agent = build_agent(use_proxy);
+    let mut request = agent
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "OopsHelper");
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request
+            .header("PRIVATE-TOKEN", token)
+            .header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request
+        .call()
+        .map_err(|err| format!("网络请求失败：{err}"))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("读取响应失败：{err}"))?;
+    if status != 200 {
+        return Err(api_error(PLATFORM, status, &text, false));
+    }
+    let raw: Vec<GitLabComment> =
+        serde_json::from_str(&text).map_err(|err| format!("解析回复失败：{err}"))?;
+    let html_base = repo.issue_url(number);
+    Ok(raw
+        .into_iter()
+        .filter(|comment| !comment.system)
+        .map(|comment| IssueComment {
+            id: comment.id,
+            body: comment.body,
+            user: comment.author.and_then(|author| {
+                let login = if author.username.is_empty() {
+                    author.name
+                } else {
+                    author.username
+                };
+                (!login.is_empty()).then_some(User { login })
+            }),
+            created_at: comment.created_at,
+            updated_at: comment.updated_at,
+            html_url: format!("{html_base}#note_{}", comment.id),
+        })
+        .collect())
 }
 
 pub(super) fn upsert_issue_comment_at(

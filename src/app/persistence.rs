@@ -178,6 +178,11 @@ pub(super) fn data_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+/// Local cache directory for issue/reply images rendered in the detail view.
+pub(super) fn image_cache_dir() -> PathBuf {
+    data_dir().join("images")
+}
+
 pub(super) fn artifact_paths(repo: &str, number: &IssueNumber) -> (PathBuf, PathBuf) {
     let base = data_dir();
     let stem = format!("{}_issue-{number}", sanitize_key(repo));

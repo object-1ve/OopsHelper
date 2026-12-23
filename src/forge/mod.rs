@@ -16,10 +16,10 @@ mod images;
 mod tests;
 mod types;
 
-pub use images::{DownloadedImage, download_image_for};
+pub use images::{DownloadedImage, download_image_file_for, download_image_for};
 #[allow(unused_imports)]
 pub use types::{
-    CommentInfo, FetchResult, Issue, IssueNumber, Label, Platform, RepoRef, User,
+    CommentInfo, FetchResult, Issue, IssueComment, IssueNumber, Label, Platform, RepoRef, User,
 };
 
 pub(crate) use http::build_agent;
@@ -94,6 +94,69 @@ pub fn fetch_issues_at(
             base, use_proxy, &repo_ref, state, page, per_page, token, since, etag,
         ),
     }
+}
+
+/// Fetch one page of issue replies/comments. Blocking; call from a background task.
+pub fn fetch_issue_comments_at(
+    base: &str,
+    use_proxy: bool,
+    repo: &str,
+    number: &IssueNumber,
+    page: u32,
+    per_page: u32,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    let repo_ref = parse_repo(repo)?;
+    match repo_ref.platform {
+        Platform::GitHub => github::fetch_issue_comments_at(
+            base, use_proxy, &repo_ref, number, page, per_page, token,
+        ),
+        Platform::GitLab => gitlab::fetch_issue_comments_at(
+            base, use_proxy, &repo_ref, number, page, per_page, token,
+        ),
+        Platform::Gitee => gitee::fetch_issue_comments_at(
+            base, use_proxy, &repo_ref, number, page, per_page, token,
+        ),
+    }
+}
+
+/// Fetch all pages of issue replies/comments (up to 500) using the provider API.
+pub fn fetch_issue_comments_all(
+    repo: &str,
+    number: &IssueNumber,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    let repo_ref = parse_repo(repo)?;
+    fetch_issue_comments_all_at(
+        &repo_ref.platform.api_base(),
+        true,
+        repo,
+        number,
+        token,
+    )
+}
+
+/// Fetch all pages of issue replies/comments against an explicit API base.
+pub fn fetch_issue_comments_all_at(
+    base: &str,
+    use_proxy: bool,
+    repo: &str,
+    number: &IssueNumber,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    const PER_PAGE: u32 = 100;
+    const MAX_PAGES: u32 = 5;
+    let mut comments = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let mut batch =
+            fetch_issue_comments_at(base, use_proxy, repo, number, page, PER_PAGE, token)?;
+        let fetched = batch.len();
+        comments.append(&mut batch);
+        if fetched < PER_PAGE as usize {
+            break;
+        }
+    }
+    Ok(comments)
 }
 
 /// Create or update an issue comment against an explicit API base.

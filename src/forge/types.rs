@@ -472,3 +472,19 @@ pub struct CommentInfo {
     pub id: u64,
     pub html_url: String,
 }
+
+/// One issue reply/comment returned by the provider's list endpoint.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct IssueComment {
+    pub id: u64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub html_url: String,
+}

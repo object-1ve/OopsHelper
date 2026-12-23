@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use super::http::{api_error, build_agent, encode_query, header_string};
 use super::types::{
-    CommentInfo, FetchResult, Issue, IssueNumber, Label, Platform, RepoRef, User,
+    CommentInfo, FetchResult, Issue, IssueComment, IssueNumber, Label, Platform, RepoRef, User,
 };
 
 const PLATFORM: Platform = Platform::Gitee;
@@ -54,6 +54,19 @@ struct GiteeIssue {
 #[derive(Debug, Deserialize)]
 struct GiteeNote {
     id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GiteeComment {
+    id: u64,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    user: Option<GiteeUser>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
 }
 
 fn normalize_state(state: &str) -> String {
@@ -179,6 +192,59 @@ pub(super) fn fetch_issues_at(
         etag: response_etag,
         not_modified: false,
     })
+}
+
+pub(super) fn fetch_issue_comments_at(
+    base: &str,
+    use_proxy: bool,
+    repo: &RepoRef,
+    number: &IssueNumber,
+    page: u32,
+    per_page: u32,
+    token: Option<&str>,
+) -> Result<Vec<IssueComment>, String> {
+    let url = format!(
+        "{base}/repos/{}/{}/issues/{number}/comments?per_page={per_page}&page={page}",
+        repo.owner(),
+        repo.name()
+    );
+    let url = with_token(url, token);
+    let agent = build_agent(use_proxy);
+    let mut response = agent
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("User-Agent", "OopsHelper")
+        .call()
+        .map_err(|err| format!("网络请求失败：{err}"))?;
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|err| format!("读取响应失败：{err}"))?;
+    if status != 200 {
+        return Err(api_error(PLATFORM, status, &text, false));
+    }
+    let raw: Vec<GiteeComment> =
+        serde_json::from_str(&text).map_err(|err| format!("解析回复失败：{err}"))?;
+    let html_base = repo.issue_url(number);
+    Ok(raw
+        .into_iter()
+        .map(|comment| IssueComment {
+            id: comment.id,
+            body: comment.body,
+            user: comment.user.and_then(|user| {
+                let login = if user.login.is_empty() {
+                    user.name
+                } else {
+                    user.login
+                };
+                (!login.is_empty()).then_some(User { login })
+            }),
+            created_at: comment.created_at,
+            updated_at: comment.updated_at,
+            html_url: format!("{html_base}#note-{}", comment.id),
+        })
+        .collect())
 }
 
 pub(super) fn upsert_issue_comment_at(

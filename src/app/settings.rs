@@ -396,6 +396,7 @@ impl OopsHelper {
         }
         self.merge_persisted_issues();
         self.ensure_selection();
+        self.ensure_selected_detail(cx);
         self.save_config(cx);
         cx.notify();
     }

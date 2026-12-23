@@ -1,7 +1,11 @@
 //! Download images referenced by issue bodies so they can be attached to the
-//! omp RPC `prompt` command (base64 image content blocks).
+//! omp RPC `prompt` command (base64 image content blocks) or rendered in the
+//! detail view (local cache files).
+
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
+use sha2::{Digest, Sha256};
 
 use super::http::build_agent;
 use super::Platform;
@@ -80,16 +84,16 @@ fn resolve_mime(bytes: &[u8], content_type: &str) -> Option<String> {
     header.starts_with("image/").then_some(header)
 }
 
-/// Download one image (blocking; call from a background thread).
+/// Fetch one image and validate it is a supported web image format.
 ///
 /// Only URLs hosted by `platform` receive the token as Bearer auth; ureq drops
 /// the Authorization header on cross-host redirects (`RedirectAuthHeaders::Never`),
 /// so signed CDN URLs work without leaking the token.
-pub fn download_image_for(
+fn fetch_image_bytes(
     platform: Platform,
     url: &str,
     token: Option<&str>,
-) -> Result<DownloadedImage, String> {
+) -> Result<(Vec<u8>, String), String> {
     let url = url.trim();
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err(format!("不是 http(s) 图片地址：{url}"));
@@ -148,10 +152,56 @@ pub fn download_image_for(
     ) {
         return Err(format!("不支持的图片类型：{mime}"));
     }
+    Ok((bytes, mime))
+}
+
+/// Download one image (blocking; call from a background thread).
+pub fn download_image_for(
+    platform: Platform,
+    url: &str,
+    token: Option<&str>,
+) -> Result<DownloadedImage, String> {
+    let (bytes, mime) = fetch_image_bytes(platform, url, token)?;
     let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
     Ok(DownloadedImage {
         mime,
         base64,
         bytes: bytes.len(),
     })
+}
+
+/// Download one image into `cache_dir` and return the local cache file path.
+///
+/// Existing cache files are reused without another network request; downloads
+/// are written to a temporary file first so the UI never reads partial data.
+pub fn download_image_file_for(
+    platform: Platform,
+    url: &str,
+    token: Option<&str>,
+    cache_dir: &Path,
+) -> Result<PathBuf, String> {
+    let url = url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(format!("不是 http(s) 图片地址：{url}"));
+    }
+    let hash = hex::encode(Sha256::digest(url.as_bytes()));
+    let path = cache_dir.join(format!("{hash}.img"));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let (bytes, _mime) = fetch_image_bytes(platform, url, token)?;
+    std::fs::create_dir_all(cache_dir).map_err(|err| format!("创建图片缓存目录失败：{err}"))?;
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|err| format!("保存图片失败：{err}"))?;
+    match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(path),
+        Err(_) if path.is_file() => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(path)
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("保存图片失败：{err}"))
+        }
+    }
 }

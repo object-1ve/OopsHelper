@@ -440,6 +440,166 @@ fn gitlab_fetch_sends_updated_after_and_etag() {
 }
 
 #[test]
+fn github_fetch_comments_maps_fields_and_auth() {
+    let (base, captured) = spawn_mock(
+        200,
+        r#"[{"id":77,"body":"已修复","user":{"login":"alice"},"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T01:00:00Z","html_url":"https://github.com/o/r/issues/42#issuecomment-77"}]"#,
+    );
+    let comments = fetch_issue_comments_at(
+        &base,
+        false,
+        "o/r",
+        &IssueNumber::from(42),
+        1,
+        100,
+        Some("tok"),
+    )
+    .expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, 77);
+    assert_eq!(comments[0].body, "已修复");
+    assert_eq!(
+        comments[0].user.as_ref().map(|user| user.login.as_str()),
+        Some("alice")
+    );
+    assert_eq!(
+        comments[0].html_url,
+        "https://github.com/o/r/issues/42#issuecomment-77"
+    );
+    let request = captured.lock().unwrap().clone();
+    assert!(
+        request.starts_with("GET /repos/o/r/issues/42/comments?per_page=100&page=1 "),
+        "{request}"
+    );
+    assert!(request.contains("authorization: Bearer tok"), "{request}");
+}
+
+#[test]
+fn gitlab_fetch_comments_filters_system_notes() {
+    let (base, captured) = spawn_mock(
+        200,
+        r#"[{"id":1,"body":"system","system":true,"author":{"username":"bot"},"created_at":"t","updated_at":"t"},{"id":2,"body":"reply","system":false,"author":{"username":"bob"},"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}]"#,
+    );
+    let comments = fetch_issue_comments_at(
+        &base,
+        false,
+        "gitlab.com/group/repo",
+        &IssueNumber::from(42),
+        1,
+        100,
+        Some("tok"),
+    )
+    .expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, 2);
+    assert_eq!(comments[0].body, "reply");
+    assert_eq!(
+        comments[0].user.as_ref().map(|user| user.login.as_str()),
+        Some("bob")
+    );
+    assert_eq!(
+        comments[0].html_url,
+        "https://gitlab.com/group/repo/-/issues/42#note_2"
+    );
+    let request = captured.lock().unwrap().clone();
+    assert!(
+        request.starts_with(
+            "GET /projects/group%2Frepo/issues/42/notes?per_page=100&page=1&sort=asc&order_by=created_at "
+        ),
+        "{request}"
+    );
+    assert!(request.contains("private-token: tok"), "{request}");
+}
+
+#[test]
+fn gitee_fetch_comments_maps_fields() {
+    let (base, captured) = spawn_mock(
+        200,
+        r#"[{"id":88,"body":"回复","user":{"login":"carol"},"created_at":"2026-01-02T00:00:00Z","updated_at":"2026-01-02T00:00:00Z"}]"#,
+    );
+    let comments = fetch_issue_comments_at(
+        &base,
+        false,
+        "gitee.com/o/r",
+        &IssueNumber::from("I123ABC"),
+        1,
+        100,
+        Some("tok"),
+    )
+    .expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].id, 88);
+    assert_eq!(comments[0].body, "回复");
+    assert_eq!(
+        comments[0].user.as_ref().map(|user| user.login.as_str()),
+        Some("carol")
+    );
+    assert_eq!(
+        comments[0].html_url,
+        "https://gitee.com/o/r/issues/I123ABC#note-88"
+    );
+    let request = captured.lock().unwrap().clone();
+    assert!(
+        request.starts_with(
+            "GET /repos/o/r/issues/I123ABC/comments?per_page=100&page=1&access_token=tok "
+        ),
+        "{request}"
+    );
+}
+
+#[test]
+fn fetch_comments_all_reads_single_short_page() {
+    let (base, _) = spawn_mock(
+        200,
+        r#"[{"id":77,"body":"one","user":{"login":"alice"},"created_at":"t","updated_at":"t","html_url":"u"}]"#,
+    );
+    let comments =
+        fetch_issue_comments_all_at(&base, false, "o/r", &IssueNumber::from(42), Some("tok"))
+            .expect("comments");
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "one");
+}
+
+#[test]
+fn download_image_file_writes_and_reuses_cache() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let png: &'static [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-body";
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            png.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.write_all(png);
+        let _ = stream.flush();
+    });
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "oopshelper-image-test-{}-{unique}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let url = format!("http://{addr}/a.png");
+    let path = download_image_file_for(Platform::GitHub, &url, None, &dir).expect("download");
+    assert_eq!(std::fs::read(&path).unwrap(), png);
+    let cached = download_image_file_for(Platform::GitHub, &url, None, &dir).expect("cached");
+    assert_eq!(cached, path);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn github_comment_and_close_writes() {
     let (base, captured) = spawn_mock(
         201,
