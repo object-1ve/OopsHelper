@@ -54,7 +54,7 @@ use crate::updater;
 use self::persistence::{
     append_poll_log, load_config, load_persisted_runs, validate_local_repo,
 };
-use self::runs::prune_queued_runs;
+use self::runs::{prune_queued_runs, sync_run_issue_states};
 use self::poll::{clamp_poll_interval_secs, DEFAULT_POLL_INTERVAL_SECS};
 use self::release::{
     normalize_release_interval_secs, normalize_release_min_commits,
@@ -950,6 +950,12 @@ impl OopsHelper {
                         let incoming = data.issues.len();
                         let has_more = data.has_more;
                         let complete_open = state == "open" && !has_more;
+                        let synced = sync_run_issue_states(
+                            &mut this.runs,
+                            &repo,
+                            &data.issues,
+                            complete_open,
+                        );
                         let pruned = prune_queued_runs(
                             &mut this.runs,
                             &mut this.queue,
@@ -967,7 +973,7 @@ impl OopsHelper {
                             poll.error = None;
                             poll.failures = 0;
                         }
-                        if pruned > 0 {
+                        if pruned > 0 || synced {
                             this.persist_runs(true);
                         }
                         this.merge_persisted_issues();

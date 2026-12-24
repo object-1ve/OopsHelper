@@ -88,6 +88,35 @@ pub(super) fn prune_queued_runs(
     removed.len()
 }
 
+/// Refresh run issue snapshots from fresh provider data. When `complete_open`
+/// is true, open runs missing from `fresh` are marked closed so stale
+/// paused/stopped runs stop resurfacing under the Open filter.
+pub(super) fn sync_run_issue_states(
+    runs: &mut HashMap<(String, IssueNumber), RunEntry>,
+    repo: &str,
+    fresh: &[Issue],
+    complete_open: bool,
+) -> bool {
+    let fresh_by_number: HashMap<&IssueNumber, &Issue> =
+        fresh.iter().map(|issue| (&issue.number, issue)).collect();
+    let mut changed = false;
+    for ((run_repo, number), entry) in runs.iter_mut() {
+        if run_repo != repo {
+            continue;
+        }
+        if let Some(issue) = fresh_by_number.get(number) {
+            if entry.issue.state != issue.state || entry.issue.updated_at != issue.updated_at {
+                entry.issue = (*issue).clone();
+                changed = true;
+            }
+        } else if complete_open && entry.issue.state == "open" {
+            entry.issue.state = "closed".to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// Fetch every open issue for `repo` (up to the safety cap). Returns the open
 /// issues and whether the list is complete.
 fn fetch_open_issues_all(repo: &str, token: Option<&str>) -> Result<(Vec<Issue>, bool), String> {
@@ -397,6 +426,7 @@ impl OopsHelper {
     /// Apply freshly fetched open issues for one repo to the queue and cache.
     /// Returns the number of queued runs removed because their issue is closed.
     fn apply_dispatch_open_issues(&mut self, repo: &str, issues: Vec<Issue>, complete: bool) -> usize {
+        sync_run_issue_states(&mut self.runs, repo, &issues, complete);
         let removed = prune_queued_runs(&mut self.runs, &mut self.queue, repo, &issues, complete);
         match self.state_filter {
             StateFilter::Open => {

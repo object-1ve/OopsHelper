@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui::{AppContext, Context};
 
 use super::persistence::append_poll_log;
-use super::runs::prune_queued_runs;
+use super::runs::{prune_queued_runs, sync_run_issue_states};
 use super::token;
 use super::widgets::now_hms;
 use super::{OopsHelper, PAGE_SIZE};
@@ -23,9 +23,6 @@ pub(super) const POLL_INTERVAL_MAX_SECS: u64 = 3600;
 const POLL_TICK_SECS: u64 = 1;
 /// Upper bound for exponential failure backoff.
 const POLL_BACKOFF_MAX_SECS: u64 = 900;
-/// Overlap subtracted from the newest `updated_at` when building `since`,
-/// so clock skew and same-second updates are not missed.
-const POLL_SINCE_OVERLAP_SECS: i64 = 60;
 /// Consecutive-failure count used after a rate-limit response (403/429).
 const POLL_RATE_LIMIT_FAILURES: u32 = 5;
 
@@ -33,7 +30,6 @@ struct PollRequest {
     generation: u64,
     repo: String,
     state: String,
-    since: Option<String>,
     etag: Option<String>,
     token: Option<String>,
     started_at: Instant,
@@ -118,22 +114,6 @@ pub(super) fn is_rate_limit_error(message: &str) -> bool {
         || message.contains("Too Many Requests")
 }
 
-/// `since` value for incremental polling: the newest `updated_at` seen in the
-/// current list minus a small overlap, formatted as RFC 3339 UTC. `None` when
-/// no valid timestamp exists (falls back to a full page-1 fetch).
-pub(super) fn poll_since(issues: &[Issue]) -> Option<String> {
-    let latest = issues
-        .iter()
-        .filter_map(|issue| chrono::DateTime::parse_from_rfc3339(issue.updated_at.trim()).ok())
-        .max()?;
-    let since = latest - chrono::Duration::seconds(POLL_SINCE_OVERLAP_SECS);
-    Some(
-        since
-            .with_timezone(&chrono::Utc)
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-    )
-}
-
 pub(super) fn issue_matches_state(issue: &Issue, state: &str) -> bool {
     match state {
         "open" => issue.state == "open",
@@ -208,7 +188,6 @@ impl OopsHelper {
                 let repo = request.repo.clone();
                 let platform = Platform::from_repo(&repo);
                 let state = request.state.clone();
-                let since = request.since.clone();
                 let etag = request.etag.clone();
                 let token = request.token.clone();
                 let (result, refreshed) = cx
@@ -224,7 +203,7 @@ impl OopsHelper {
                                     1,
                                     PAGE_SIZE,
                                     token,
-                                    since.as_deref(),
+                                    None,
                                     etag.as_deref(),
                                 )
                             },
@@ -378,12 +357,6 @@ impl OopsHelper {
         }
         let (repo, _) = selected?;
         let state = self.state_filter.query().to_string();
-        let since = poll_since(
-            self.repo_polls
-                .get(&repo)
-                .map(|poll| poll.issues.as_slice())
-                .unwrap_or(&[]),
-        );
         let etag = self.poll_etags.get(&(repo.clone(), state.clone())).cloned();
         let token = self.current_token_for(&repo);
         let failures = self
@@ -392,11 +365,10 @@ impl OopsHelper {
             .map_or(0, |poll| poll.failures);
         let effective_interval_secs = poll_interval_secs(failures, self.poll_interval_secs);
         append_poll_log(&format!(
-            "[POLL START] repo={repo} state={state} window={} configured={}s effective={}s failures={failures} since={} etag={}",
+            "[POLL START] repo={repo} state={state} window={} configured={}s effective={}s failures={failures} etag={}",
             if self.window_active { "active" } else { "background" },
             self.poll_interval_secs,
             effective_interval_secs,
-            if since.is_some() { "yes" } else { "no" },
             if etag.is_some() { "yes" } else { "no" },
         ));
         let poll = self.repo_polls.entry(repo.clone()).or_default();
@@ -408,7 +380,6 @@ impl OopsHelper {
             generation,
             repo,
             state,
-            since,
             etag,
             token,
             started_at,
@@ -461,37 +432,41 @@ impl OopsHelper {
                 let not_modified = data.not_modified;
                 let incoming = data.issues.len();
                 let has_more = data.has_more;
-                let complete_open =
-                    request.state == "open" && request.since.is_none() && !has_more;
-                let pruned = if not_modified {
-                    0
+                let complete_open = request.state == "open" && !has_more;
+                let (pruned, synced) = if not_modified {
+                    (0, false)
                 } else {
-                    prune_queued_runs(
+                    let synced = sync_run_issue_states(
+                        &mut self.runs,
+                        &request.repo,
+                        &data.issues,
+                        complete_open,
+                    );
+                    let pruned = prune_queued_runs(
                         &mut self.runs,
                         &mut self.queue,
                         &request.repo,
                         &data.issues,
                         complete_open,
-                    )
+                    );
+                    (pruned, synced)
                 };
                 if let Some(poll) = self.repo_polls.get_mut(&request.repo) {
                     poll.failures = 0;
                     poll.error = None;
                     if !not_modified {
-                        if data.has_more {
-                            // More than one page changed since the last poll:
-                            // the response is the new page 1, so reset pagination.
-                            poll.issues = data.issues;
-                            poll.page = 1;
-                            poll.has_more = true;
-                        } else {
-                            merge_poll_issues(&mut poll.issues, data.issues, &request.state);
-                        }
+                        // Page 1 is the authoritative list for the active
+                        // filter: replace the cache so issues that left the
+                        // filter (closed or reopened) disappear.
+                        poll.issues = data.issues;
+                        poll.issues.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+                        poll.page = 1;
+                        poll.has_more = has_more;
                     }
                 }
                 self.last_loaded = Some(now_hms());
                 if !not_modified {
-                    if pruned > 0 {
+                    if pruned > 0 || synced {
                         self.persist_runs(true);
                     }
                     self.merge_persisted_issues();

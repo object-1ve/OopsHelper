@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, ScrollHandle};
 
+use super::poll::issue_matches_state;
 use super::{OopsHelper, PersistedRun, PersistedRuns, RunEntry, SavedConfig};
 use crate::forge::{Issue, IssueNumber, Platform};
 use crate::omp::RunStatus;
@@ -377,13 +378,16 @@ impl OopsHelper {
     }
 
     /// Keep issues with active/paused runs visible in their repo's cache even
-    /// when a fetch no longer returns them.
+    /// when a fetch no longer returns them, as long as they still match the
+    /// active state filter (closed runs do not resurface under Open).
     pub(super) fn merge_persisted_issues(&mut self) {
+        let state = self.state_filter.query();
         let additions: Vec<(String, Issue)> = self
             .runs
             .iter()
             .filter(|((repo, _), entry)| {
                 self.repos.contains(repo)
+                    && issue_matches_state(&entry.issue, state)
                     && matches!(
                         entry.status,
                         RunStatus::Paused

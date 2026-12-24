@@ -3,7 +3,7 @@ use super::persistence::{
 };
 use super::poll::{
     clamp_poll_interval_secs, format_poll_countdown, is_rate_limit_error, merge_poll_issues,
-    parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_repo_due, poll_since,
+    parse_poll_interval_secs, poll_interval_secs, poll_remaining_secs, poll_repo_due,
 };
 use super::release::{
     normalize_release_interval_secs, normalize_release_min_commits, parse_release_interval_secs,
@@ -778,16 +778,52 @@ fn rate_limit_errors_are_classified() {
 }
 
 #[test]
-fn poll_since_uses_newest_updated_at_with_overlap() {
-    let older = issue_with(1, "open", "2026-01-02T00:00:00Z");
-    let newer = issue_with(2, "open", "2026-01-02T01:30:00Z");
+fn sync_run_issue_states_marks_absent_open_runs_closed_on_complete_fetch() {
+    use super::runs::sync_run_issue_states;
+    use std::path::PathBuf;
+
+    let key = |number: u64| ("o/r".to_string(), IssueNumber::from(number));
+    let mut runs = HashMap::new();
+    let mut paused =
+        RunEntry::queued(issue_with(1, "open", "2026-01-02T00:00:00Z"), PathBuf::from("D:/repo"));
+    paused.status = RunStatus::Paused;
+    runs.insert(key(1), paused);
+    let mut stopped =
+        RunEntry::queued(issue_with(2, "open", "2026-01-02T00:00:00Z"), PathBuf::from("D:/repo"));
+    stopped.status = RunStatus::Stopped;
+    runs.insert(key(2), stopped);
+    let mut other =
+        RunEntry::queued(issue_with(3, "open", "2026-01-02T00:00:00Z"), PathBuf::from("D:/repo"));
+    other.status = RunStatus::Paused;
+    runs.insert(("o/other".to_string(), IssueNumber::from(3)), other);
+
+    // Incremental (incomplete) fetch updates present issues but does not mark
+    // absent ones closed.
+    let fresh = vec![issue_with(1, "open", "2026-01-03T00:00:00Z")];
+    assert!(sync_run_issue_states(&mut runs, "o/r", &fresh, false));
     assert_eq!(
-        poll_since(&[older, newer]),
-        Some("2026-01-02T01:29:00Z".to_string())
+        runs.get(&key(1)).unwrap().issue.updated_at,
+        "2026-01-03T00:00:00Z"
     );
-    assert_eq!(poll_since(&[]), None);
-    let invalid = issue_with(3, "open", "t");
-    assert_eq!(poll_since(&[invalid]), None);
+    assert_eq!(runs.get(&key(2)).unwrap().issue.state, "open");
+    assert!(!sync_run_issue_states(&mut runs, "o/r", &fresh, false));
+
+    // Complete open list: #2 disappeared, so its stopped run is marked closed.
+    assert!(sync_run_issue_states(&mut runs, "o/r", &fresh, true));
+    assert_eq!(runs.get(&key(2)).unwrap().issue.state, "closed");
+    assert_eq!(
+        runs.get(&("o/other".to_string(), IssueNumber::from(3)))
+            .unwrap()
+            .issue
+            .state,
+        "open"
+    );
+    assert!(!sync_run_issue_states(&mut runs, "o/r", &fresh, true));
+
+    // Explicitly closed issue from a closed/all fetch updates the snapshot.
+    let closed = vec![issue_with(1, "closed", "2026-01-04T00:00:00Z")];
+    assert!(sync_run_issue_states(&mut runs, "o/r", &closed, false));
+    assert_eq!(runs.get(&key(1)).unwrap().issue.state, "closed");
 }
 
 #[test]
